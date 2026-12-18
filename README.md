@@ -3,6 +3,7 @@
 </p>
 
 <h1 align="center">EChat</h1>
+<img width="1115" height="628" alt="image" src="https://github.com/user-attachments/assets/166b90a1-6d5d-48ee-997b-27ec6fe29401" />
 
 <p align="center">
   <strong>Ứng dụng chat Terminal (TUI) hiện đại viết bằng Rust — Mã hóa đầu cuối (E2EE), hoạt động trên 1 database Supabase duy nhất.</strong>
