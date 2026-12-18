@@ -48,6 +48,8 @@ pub struct FriendSummary {
     pub peer_last_read_id: i64,
     #[serde(default, deserialize_with = "null_to_false")]
     pub is_typing: bool,
+    #[serde(default)]
+    pub chat_rev: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +89,8 @@ pub struct CommunityRoomSummary {
     pub peer_last_read_id: i64,
     #[serde(default)]
     pub typing_users: Vec<String>,
+    #[serde(default)]
+    pub chat_rev: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,6 +203,8 @@ pub struct RoomMessage {
     pub sender_username: String,
     pub content: String,
     pub created_at: DateTime<Utc>,
+    #[serde(default, deserialize_with = "null_to_false")]
+    pub is_recalled: bool,
     #[serde(default)]
     pub reply_to_id: Option<i64>,
     #[serde(default)]
@@ -207,6 +213,8 @@ pub struct RoomMessage {
     pub reply_to_sender_username: Option<String>,
     #[serde(default)]
     pub reply_to_content: Option<String>,
+    #[serde(default, deserialize_with = "null_to_false")]
+    pub reply_to_recalled: bool,
     #[serde(default, deserialize_with = "null_to_false")]
     pub reply_to_has_attachments: bool,
     #[serde(default)]
@@ -296,6 +304,8 @@ pub struct Message {
     pub content: String,
     pub created_at: DateTime<Utc>,
     pub read_at: Option<DateTime<Utc>>,
+    #[serde(default, deserialize_with = "null_to_false")]
+    pub is_recalled: bool,
     #[serde(default)]
     pub reply_to_id: Option<i64>,
     #[serde(default)]
@@ -305,9 +315,28 @@ pub struct Message {
     #[serde(default)]
     pub reply_to_content: Option<String>,
     #[serde(default, deserialize_with = "null_to_false")]
+    pub reply_to_recalled: bool,
+    #[serde(default, deserialize_with = "null_to_false")]
     pub reply_to_has_attachments: bool,
     #[serde(default)]
     pub attachments: Vec<AttachmentMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageObjectRef {
+    pub storage_bucket: String,
+    pub storage_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageActionResponse {
+    #[serde(default)]
+    pub ok: bool,
+    pub message_id: i64,
+    #[serde(default)]
+    pub for_everyone: bool,
+    #[serde(default)]
+    pub storage_objects: Vec<StorageObjectRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

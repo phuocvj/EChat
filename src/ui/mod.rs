@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod chat;
 pub mod confirm;
+pub mod delete_modal;
 pub mod file_modals;
 pub mod help;
 pub mod media_modals;
@@ -54,6 +55,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
                 Overlay::MyFiles => file_modals::render_my_files(frame, main_area, app),
                 Overlay::Settings => settings::render(frame, main_area, app),
                 Overlay::Confirm(action) => confirm::render(frame, main_area, action, &app.theme),
+                Overlay::DeleteMessage => delete_modal::render(frame, main_area, app),
                 Overlay::Help => help::render(frame, main_area, &app.theme),
             }
         }

@@ -68,6 +68,10 @@ const LEFT_SECTIONS: &[HelpSection] = &[
                 description: "Reply / Quote tin (Alt+↑/↓)",
             },
             HelpEntry {
+                keys: "Hover tin",
+                description: "Hiện [Thu hồi] / [Xóa] dưới tin của bạn",
+            },
+            HelpEntry {
                 keys: "Alt+V/Ctrl+V",
                 description: "Dán file, ảnh & ảnh chụp màn hình",
             },
@@ -150,7 +154,7 @@ const RIGHT_SECTIONS: &[HelpSection] = &[
 
 pub fn render(frame: &mut Frame, area: Rect, theme: &Theme) {
     let popup_w = 88u16.min(area.width.saturating_sub(2).max(60));
-    let popup_h = 23u16.min(area.height.saturating_sub(1).max(16));
+    let popup_h = 24u16.min(area.height.saturating_sub(1).max(16));
     let popup = centered_rect(popup_w, popup_h, area);
     frame.render_widget(Clear, popup);
 

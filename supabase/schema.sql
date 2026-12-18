@@ -78,6 +78,10 @@ CREATE TABLE IF NOT EXISTS public.messages (
 
 ALTER TABLE public.messages
     ADD COLUMN IF NOT EXISTS reply_to_id BIGINT REFERENCES public.messages(id) ON DELETE SET NULL;
+ALTER TABLE public.messages
+    ADD COLUMN IF NOT EXISTS is_recalled BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE public.messages
+    ADD COLUMN IF NOT EXISTS recalled_at TIMESTAMPTZ;
 
 -- Allow encrypted ciphertext payloads (E2E1:...) up to 8000 chars
 DO $$
@@ -159,6 +163,10 @@ CREATE TABLE IF NOT EXISTS public.room_messages (
 
 ALTER TABLE public.room_messages
     ADD COLUMN IF NOT EXISTS reply_to_id BIGINT REFERENCES public.room_messages(id) ON DELETE SET NULL;
+ALTER TABLE public.room_messages
+    ADD COLUMN IF NOT EXISTS is_recalled BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE public.room_messages
+    ADD COLUMN IF NOT EXISTS recalled_at TIMESTAMPTZ;
 
 DO $$
 BEGIN
@@ -264,6 +272,28 @@ CREATE INDEX IF NOT EXISTS idx_typing_status_room
     ON public.typing_status (room_id, updated_at DESC)
     WHERE room_id IS NOT NULL;
 
+-- Per-user hidden messages ("Xóa ở phía tôi")
+CREATE TABLE IF NOT EXISTS public.message_hidden (
+    user_id    UUID NOT NULL REFERENCES public.app_users(id) ON DELETE CASCADE,
+    message_id BIGINT NOT NULL REFERENCES public.messages(id) ON DELETE CASCADE,
+    hidden_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS public.room_message_hidden (
+    user_id    UUID NOT NULL REFERENCES public.app_users(id) ON DELETE CASCADE,
+    message_id BIGINT NOT NULL REFERENCES public.room_messages(id) ON DELETE CASCADE,
+    hidden_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, message_id)
+);
+
+-- Lightweight conversation revision counter for real-time recall/delete sync
+CREATE TABLE IF NOT EXISTS public.conversation_revisions (
+    conv_key   TEXT PRIMARY KEY,
+    rev        BIGINT NOT NULL DEFAULT 1,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- One-time schema migration tracker
 CREATE TABLE IF NOT EXISTS public.echat_migrations (
     name       TEXT PRIMARY KEY,
@@ -310,6 +340,9 @@ ALTER TABLE public.chat_attachments       ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.chat_attachment_chunks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.echat_migrations       ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.typing_status          ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.message_hidden         ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.room_message_hidden    ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.conversation_revisions ENABLE ROW LEVEL SECURITY;
 
 REVOKE ALL ON TABLE public.app_users              FROM anon, authenticated;
 REVOKE ALL ON TABLE public.user_sessions          FROM anon, authenticated;
@@ -324,6 +357,9 @@ REVOKE ALL ON TABLE public.chat_attachments       FROM anon, authenticated;
 REVOKE ALL ON TABLE public.chat_attachment_chunks FROM anon, authenticated;
 REVOKE ALL ON TABLE public.echat_migrations       FROM anon, authenticated;
 REVOKE ALL ON TABLE public.typing_status          FROM anon, authenticated;
+REVOKE ALL ON TABLE public.message_hidden         FROM anon, authenticated;
+REVOKE ALL ON TABLE public.room_message_hidden    FROM anon, authenticated;
+REVOKE ALL ON TABLE public.conversation_revisions FROM anon, authenticated;
 
 -- ----------------------------------------------------------------------------
 -- 3. Internal Helper: Resolve & Refresh Session
@@ -878,7 +914,12 @@ BEGIN
                 WHERE ts.user_id = u.id
                   AND ts.dm_peer_id = v_uid
                   AND ts.updated_at > now() - interval '5 seconds'
-            )
+            ),
+            'chat_rev', COALESCE((
+                SELECT cr.rev
+                FROM public.conversation_revisions cr
+                WHERE cr.conv_key = 'dm:' || LEAST(v_uid, u.id)::text || ':' || GREATEST(v_uid, u.id)::text
+            ), 0)
         ) AS friend_row
         FROM public.friendships f
         JOIN public.app_users u
@@ -889,12 +930,22 @@ BEGIN
             WHERE m.sender_id = u.id
               AND m.receiver_id = v_uid
               AND m.read_at IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.message_hidden mh
+                  WHERE mh.user_id = v_uid AND mh.message_id = m.id
+              )
         ) unread ON true
         LEFT JOIN LATERAL (
-            SELECT m.content, m.created_at
+            SELECT
+                CASE WHEN COALESCE(m.is_recalled, false) THEN 'Tin nhắn này đã bị thu hồi' ELSE m.content END AS content,
+                m.created_at
             FROM public.messages m
             WHERE LEAST(m.sender_id, m.receiver_id) = LEAST(v_uid, u.id)
               AND GREATEST(m.sender_id, m.receiver_id) = GREATEST(v_uid, u.id)
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.message_hidden mh
+                  WHERE mh.user_id = v_uid AND mh.message_id = m.id
+              )
             ORDER BY m.id DESC
             LIMIT 1
         ) last_msg ON true
@@ -976,7 +1027,12 @@ BEGIN
                       AND ts.user_id <> v_uid
                       AND ts.updated_at > now() - interval '5 seconds'
                 ), '[]'::jsonb)
-            END
+            END,
+            'chat_rev', COALESCE((
+                SELECT cr.rev
+                FROM public.conversation_revisions cr
+                WHERE cr.conv_key = 'room:' || r.id::text
+            ), 0)
         ) AS room_row
         FROM public.community_rooms r
         LEFT JOIN public.room_members my_mem
@@ -995,12 +1051,23 @@ BEGIN
             WHERE m.room_id = r.id
               AND m.id > COALESCE(my_mem.last_read_message_id, 0)
               AND m.sender_id <> v_uid
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.room_message_hidden rmh
+                  WHERE rmh.user_id = v_uid AND rmh.message_id = m.id
+              )
         ) unread ON my_mem.user_id IS NOT NULL
         LEFT JOIN LATERAL (
-            SELECT m.content, m.created_at, u.username AS sender_username
+            SELECT
+                CASE WHEN COALESCE(m.is_recalled, false) THEN 'Tin nhắn này đã bị thu hồi' ELSE m.content END AS content,
+                m.created_at,
+                u.username AS sender_username
             FROM public.room_messages m
             JOIN public.app_users u ON u.id = m.sender_id
             WHERE m.room_id = r.id
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.room_message_hidden rmh
+                  WHERE rmh.user_id = v_uid AND rmh.message_id = m.id
+              )
             ORDER BY m.id DESC
             LIMIT 1
         ) last_msg ON true
@@ -1040,7 +1107,12 @@ BEGIN
                 WHERE ts.room_id = r.id
                   AND ts.user_id <> v_uid
                   AND ts.updated_at > now() - interval '5 seconds'
-            ), '[]'::jsonb)
+            ), '[]'::jsonb),
+            'chat_rev', COALESCE((
+                SELECT cr.rev
+                FROM public.conversation_revisions cr
+                WHERE cr.conv_key = 'room:' || r.id::text
+            ), 0)
         ) AS room_row
         FROM public.room_members my_mem
         JOIN public.community_rooms r ON r.id = my_mem.room_id
@@ -1058,12 +1130,23 @@ BEGIN
             WHERE m.room_id = r.id
               AND m.id > my_mem.last_read_message_id
               AND m.sender_id <> v_uid
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.room_message_hidden rmh
+                  WHERE rmh.user_id = v_uid AND rmh.message_id = m.id
+              )
         ) unread ON true
         LEFT JOIN LATERAL (
-            SELECT m.content, m.created_at, u.username AS sender_username
+            SELECT
+                CASE WHEN COALESCE(m.is_recalled, false) THEN 'Tin nhắn này đã bị thu hồi' ELSE m.content END AS content,
+                m.created_at,
+                u.username AS sender_username
             FROM public.room_messages m
             JOIN public.app_users u ON u.id = m.sender_id
             WHERE m.room_id = r.id
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.room_message_hidden rmh
+                  WHERE rmh.user_id = v_uid AND rmh.message_id = m.id
+              )
             ORDER BY m.id DESC
             LIMIT 1
         ) last_msg ON true
@@ -1130,13 +1213,15 @@ BEGIN
                     'id', m.id,
                     'sender_id', m.sender_id,
                     'receiver_id', m.receiver_id,
-                    'content', m.content,
+                    'content', CASE WHEN COALESCE(m.is_recalled, false) THEN '' ELSE m.content END,
                     'created_at', m.created_at,
                     'read_at', m.read_at,
+                    'is_recalled', COALESCE(m.is_recalled, false),
                     'reply_to_id', m.reply_to_id,
                     'reply_to_sender_id', pm.sender_id,
                     'reply_to_sender_username', pu.username,
-                    'reply_to_content', pm.content,
+                    'reply_to_content', CASE WHEN COALESCE(pm.is_recalled, false) THEN '' ELSE pm.content END,
+                    'reply_to_recalled', COALESCE(pm.is_recalled, false),
                     'reply_to_has_attachments', (pm.id IS NOT NULL AND EXISTS (
                         SELECT 1 FROM public.chat_attachments pa WHERE pa.dm_message_id = pm.id
                     )),
@@ -1163,6 +1248,10 @@ BEGIN
             LEFT JOIN public.app_users pu ON pu.id = pm.sender_id
             WHERE LEAST(m.sender_id, m.receiver_id) = LEAST(v_uid, p_friend_id)
               AND GREATEST(m.sender_id, m.receiver_id) = GREATEST(v_uid, p_friend_id)
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.message_hidden mh
+                  WHERE mh.user_id = v_uid AND mh.message_id = m.id
+              )
               AND m.id < p_before_id
             ORDER BY m.id DESC
             LIMIT v_limit
@@ -1176,13 +1265,15 @@ BEGIN
                     'id', m.id,
                     'sender_id', m.sender_id,
                     'receiver_id', m.receiver_id,
-                    'content', m.content,
+                    'content', CASE WHEN COALESCE(m.is_recalled, false) THEN '' ELSE m.content END,
                     'created_at', m.created_at,
                     'read_at', m.read_at,
+                    'is_recalled', COALESCE(m.is_recalled, false),
                     'reply_to_id', m.reply_to_id,
                     'reply_to_sender_id', pm.sender_id,
                     'reply_to_sender_username', pu.username,
-                    'reply_to_content', pm.content,
+                    'reply_to_content', CASE WHEN COALESCE(pm.is_recalled, false) THEN '' ELSE pm.content END,
+                    'reply_to_recalled', COALESCE(pm.is_recalled, false),
                     'reply_to_has_attachments', (pm.id IS NOT NULL AND EXISTS (
                         SELECT 1 FROM public.chat_attachments pa WHERE pa.dm_message_id = pm.id
                     )),
@@ -1209,6 +1300,10 @@ BEGIN
             LEFT JOIN public.app_users pu ON pu.id = pm.sender_id
             WHERE LEAST(m.sender_id, m.receiver_id) = LEAST(v_uid, p_friend_id)
               AND GREATEST(m.sender_id, m.receiver_id) = GREATEST(v_uid, p_friend_id)
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.message_hidden mh
+                  WHERE mh.user_id = v_uid AND mh.message_id = m.id
+              )
               AND m.id > p_after_id
             ORDER BY m.id ASC
             LIMIT v_limit
@@ -1222,13 +1317,15 @@ BEGIN
                     'id', m.id,
                     'sender_id', m.sender_id,
                     'receiver_id', m.receiver_id,
-                    'content', m.content,
+                    'content', CASE WHEN COALESCE(m.is_recalled, false) THEN '' ELSE m.content END,
                     'created_at', m.created_at,
                     'read_at', m.read_at,
+                    'is_recalled', COALESCE(m.is_recalled, false),
                     'reply_to_id', m.reply_to_id,
                     'reply_to_sender_id', pm.sender_id,
                     'reply_to_sender_username', pu.username,
-                    'reply_to_content', pm.content,
+                    'reply_to_content', CASE WHEN COALESCE(pm.is_recalled, false) THEN '' ELSE pm.content END,
+                    'reply_to_recalled', COALESCE(pm.is_recalled, false),
                     'reply_to_has_attachments', (pm.id IS NOT NULL AND EXISTS (
                         SELECT 1 FROM public.chat_attachments pa WHERE pa.dm_message_id = pm.id
                     )),
@@ -1255,6 +1352,10 @@ BEGIN
             LEFT JOIN public.app_users pu ON pu.id = pm.sender_id
             WHERE LEAST(m.sender_id, m.receiver_id) = LEAST(v_uid, p_friend_id)
               AND GREATEST(m.sender_id, m.receiver_id) = GREATEST(v_uid, p_friend_id)
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.message_hidden mh
+                  WHERE mh.user_id = v_uid AND mh.message_id = m.id
+              )
             ORDER BY m.id DESC
             LIMIT v_limit
         ) sub;
@@ -1562,12 +1663,14 @@ BEGIN
                     'room_id', m.room_id,
                     'sender_id', m.sender_id,
                     'sender_username', u.username,
-                    'content', m.content,
+                    'content', CASE WHEN COALESCE(m.is_recalled, false) THEN '' ELSE m.content END,
                     'created_at', m.created_at,
+                    'is_recalled', COALESCE(m.is_recalled, false),
                     'reply_to_id', m.reply_to_id,
                     'reply_to_sender_id', pm.sender_id,
                     'reply_to_sender_username', pu.username,
-                    'reply_to_content', pm.content,
+                    'reply_to_content', CASE WHEN COALESCE(pm.is_recalled, false) THEN '' ELSE pm.content END,
+                    'reply_to_recalled', COALESCE(pm.is_recalled, false),
                     'reply_to_has_attachments', (pm.id IS NOT NULL AND EXISTS (
                         SELECT 1 FROM public.chat_attachments pa WHERE pa.room_message_id = pm.id
                     )),
@@ -1594,6 +1697,10 @@ BEGIN
             LEFT JOIN public.room_messages pm ON pm.id = m.reply_to_id
             LEFT JOIN public.app_users pu ON pu.id = pm.sender_id
             WHERE m.room_id = p_room_id
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.room_message_hidden rmh
+                  WHERE rmh.user_id = v_uid AND rmh.message_id = m.id
+              )
               AND m.id < p_before_id
             ORDER BY m.id DESC
             LIMIT v_limit
@@ -1612,12 +1719,14 @@ BEGIN
                     'room_id', m.room_id,
                     'sender_id', m.sender_id,
                     'sender_username', u.username,
-                    'content', m.content,
+                    'content', CASE WHEN COALESCE(m.is_recalled, false) THEN '' ELSE m.content END,
                     'created_at', m.created_at,
+                    'is_recalled', COALESCE(m.is_recalled, false),
                     'reply_to_id', m.reply_to_id,
                     'reply_to_sender_id', pm.sender_id,
                     'reply_to_sender_username', pu.username,
-                    'reply_to_content', pm.content,
+                    'reply_to_content', CASE WHEN COALESCE(pm.is_recalled, false) THEN '' ELSE pm.content END,
+                    'reply_to_recalled', COALESCE(pm.is_recalled, false),
                     'reply_to_has_attachments', (pm.id IS NOT NULL AND EXISTS (
                         SELECT 1 FROM public.chat_attachments pa WHERE pa.room_message_id = pm.id
                     )),
@@ -1644,6 +1753,10 @@ BEGIN
             LEFT JOIN public.room_messages pm ON pm.id = m.reply_to_id
             LEFT JOIN public.app_users pu ON pu.id = pm.sender_id
             WHERE m.room_id = p_room_id
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.room_message_hidden rmh
+                  WHERE rmh.user_id = v_uid AND rmh.message_id = m.id
+              )
               AND m.id > p_after_id
             ORDER BY m.id ASC
             LIMIT v_limit
@@ -1661,12 +1774,14 @@ BEGIN
                     'room_id', m.room_id,
                     'sender_id', m.sender_id,
                     'sender_username', u.username,
-                    'content', m.content,
+                    'content', CASE WHEN COALESCE(m.is_recalled, false) THEN '' ELSE m.content END,
                     'created_at', m.created_at,
+                    'is_recalled', COALESCE(m.is_recalled, false),
                     'reply_to_id', m.reply_to_id,
                     'reply_to_sender_id', pm.sender_id,
                     'reply_to_sender_username', pu.username,
-                    'reply_to_content', pm.content,
+                    'reply_to_content', CASE WHEN COALESCE(pm.is_recalled, false) THEN '' ELSE pm.content END,
+                    'reply_to_recalled', COALESCE(pm.is_recalled, false),
                     'reply_to_has_attachments', (pm.id IS NOT NULL AND EXISTS (
                         SELECT 1 FROM public.chat_attachments pa WHERE pa.room_message_id = pm.id
                     )),
@@ -1693,6 +1808,10 @@ BEGIN
             LEFT JOIN public.room_messages pm ON pm.id = m.reply_to_id
             LEFT JOIN public.app_users pu ON pu.id = pm.sender_id
             WHERE m.room_id = p_room_id
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.room_message_hidden rmh
+                  WHERE rmh.user_id = v_uid AND rmh.message_id = m.id
+              )
             ORDER BY m.id DESC
             LIMIT v_limit
         ) sub;
@@ -2981,6 +3100,235 @@ BEGIN
 END;
 $$;
 
+-- Internal helper: bump conversation revision so other clients sync recall/delete immediately
+CREATE OR REPLACE FUNCTION public._echat_bump_conv_rev(p_conv_key TEXT)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+BEGIN
+    INSERT INTO public.conversation_revisions (conv_key, rev, updated_at)
+    VALUES (p_conv_key, 1, now())
+    ON CONFLICT (conv_key) DO UPDATE
+    SET rev = public.conversation_revisions.rev + 1,
+        updated_at = now();
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._echat_bump_conv_rev(TEXT) FROM PUBLIC, anon, authenticated;
+
+-- 4.36 Recall Own Message (DM or Room) -> replaces content with "Tin nhắn này đã bị thu hồi" for everyone
+CREATE OR REPLACE FUNCTION public.echat_recall_message(
+    p_token TEXT,
+    p_is_room BOOLEAN,
+    p_message_id BIGINT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+    v_uid         UUID;
+    v_sender_id   UUID;
+    v_receiver_id UUID;
+    v_room_id     INT;
+    v_storage     JSONB := '[]'::jsonb;
+    v_conv_key    TEXT;
+BEGIN
+    v_uid := public._echat_resolve_session(p_token);
+
+    IF COALESCE(p_is_room, false) THEN
+        SELECT m.sender_id, m.room_id
+        INTO v_sender_id, v_room_id
+        FROM public.room_messages m
+        WHERE m.id = p_message_id
+        FOR UPDATE;
+
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Không tìm thấy tin nhắn';
+        END IF;
+        IF v_sender_id <> v_uid THEN
+            RAISE EXCEPTION 'Bạn chỉ có thể thu hồi tin nhắn của chính mình';
+        END IF;
+
+        SELECT COALESCE(jsonb_agg(jsonb_build_object(
+            'storage_bucket', a.storage_bucket,
+            'storage_path', a.storage_path
+        )), '[]'::jsonb)
+        INTO v_storage
+        FROM public.chat_attachments a
+        WHERE a.room_message_id = p_message_id
+          AND a.storage_bucket IS NOT NULL
+          AND a.storage_path IS NOT NULL;
+
+        DELETE FROM public.chat_attachments WHERE room_message_id = p_message_id;
+
+        UPDATE public.room_messages
+        SET content = '',
+            is_recalled = true,
+            recalled_at = now()
+        WHERE id = p_message_id;
+
+        v_conv_key := 'room:' || v_room_id::text;
+    ELSE
+        SELECT m.sender_id, m.receiver_id
+        INTO v_sender_id, v_receiver_id
+        FROM public.messages m
+        WHERE m.id = p_message_id
+        FOR UPDATE;
+
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Không tìm thấy tin nhắn';
+        END IF;
+        IF v_sender_id <> v_uid THEN
+            RAISE EXCEPTION 'Bạn chỉ có thể thu hồi tin nhắn của chính mình';
+        END IF;
+
+        SELECT COALESCE(jsonb_agg(jsonb_build_object(
+            'storage_bucket', a.storage_bucket,
+            'storage_path', a.storage_path
+        )), '[]'::jsonb)
+        INTO v_storage
+        FROM public.chat_attachments a
+        WHERE a.dm_message_id = p_message_id
+          AND a.storage_bucket IS NOT NULL
+          AND a.storage_path IS NOT NULL;
+
+        DELETE FROM public.chat_attachments WHERE dm_message_id = p_message_id;
+
+        UPDATE public.messages
+        SET content = '',
+            is_recalled = true,
+            recalled_at = now()
+        WHERE id = p_message_id;
+
+        v_conv_key := 'dm:' || LEAST(v_sender_id, v_receiver_id)::text || ':' || GREATEST(v_sender_id, v_receiver_id)::text;
+    END IF;
+
+    PERFORM public._echat_bump_conv_rev(v_conv_key);
+
+    RETURN jsonb_build_object(
+        'ok', true,
+        'message_id', p_message_id,
+        'storage_objects', v_storage
+    );
+END;
+$$;
+
+-- 4.37 Delete Message (p_for_everyone = false -> Xóa ở phía tôi; true -> Xóa tất cả mọi người)
+CREATE OR REPLACE FUNCTION public.echat_delete_message(
+    p_token TEXT,
+    p_is_room BOOLEAN,
+    p_message_id BIGINT,
+    p_for_everyone BOOLEAN DEFAULT false
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+    v_uid         UUID;
+    v_sender_id   UUID;
+    v_receiver_id UUID;
+    v_room_id     INT;
+    v_storage     JSONB := '[]'::jsonb;
+    v_conv_key    TEXT;
+BEGIN
+    v_uid := public._echat_resolve_session(p_token);
+
+    IF COALESCE(p_is_room, false) THEN
+        SELECT m.sender_id, m.room_id
+        INTO v_sender_id, v_room_id
+        FROM public.room_messages m
+        WHERE m.id = p_message_id
+        FOR UPDATE;
+
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Không tìm thấy tin nhắn';
+        END IF;
+
+        IF NOT EXISTS (
+            SELECT 1 FROM public.room_members
+            WHERE room_id = v_room_id AND user_id = v_uid
+        ) THEN
+            RAISE EXCEPTION 'Bạn không ở trong phòng chat này';
+        END IF;
+
+        IF COALESCE(p_for_everyone, false) THEN
+            IF v_sender_id <> v_uid THEN
+                RAISE EXCEPTION 'Bạn chỉ có thể xóa cho tất cả mọi người với tin nhắn của chính mình';
+            END IF;
+
+            SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                'storage_bucket', a.storage_bucket,
+                'storage_path', a.storage_path
+            )), '[]'::jsonb)
+            INTO v_storage
+            FROM public.chat_attachments a
+            WHERE a.room_message_id = p_message_id
+              AND a.storage_bucket IS NOT NULL
+              AND a.storage_path IS NOT NULL;
+
+            DELETE FROM public.room_messages WHERE id = p_message_id;
+            v_conv_key := 'room:' || v_room_id::text;
+            PERFORM public._echat_bump_conv_rev(v_conv_key);
+        ELSE
+            INSERT INTO public.room_message_hidden (user_id, message_id)
+            VALUES (v_uid, p_message_id)
+            ON CONFLICT (user_id, message_id) DO NOTHING;
+        END IF;
+    ELSE
+        SELECT m.sender_id, m.receiver_id
+        INTO v_sender_id, v_receiver_id
+        FROM public.messages m
+        WHERE m.id = p_message_id
+        FOR UPDATE;
+
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Không tìm thấy tin nhắn';
+        END IF;
+
+        IF v_sender_id <> v_uid AND v_receiver_id <> v_uid THEN
+            RAISE EXCEPTION 'Bạn không có quyền thao tác tin nhắn này';
+        END IF;
+
+        IF COALESCE(p_for_everyone, false) THEN
+            IF v_sender_id <> v_uid THEN
+                RAISE EXCEPTION 'Bạn chỉ có thể xóa cho tất cả mọi người với tin nhắn của chính mình';
+            END IF;
+
+            SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                'storage_bucket', a.storage_bucket,
+                'storage_path', a.storage_path
+            )), '[]'::jsonb)
+            INTO v_storage
+            FROM public.chat_attachments a
+            WHERE a.dm_message_id = p_message_id
+              AND a.storage_bucket IS NOT NULL
+              AND a.storage_path IS NOT NULL;
+
+            DELETE FROM public.messages WHERE id = p_message_id;
+            v_conv_key := 'dm:' || LEAST(v_sender_id, v_receiver_id)::text || ':' || GREATEST(v_sender_id, v_receiver_id)::text;
+            PERFORM public._echat_bump_conv_rev(v_conv_key);
+        ELSE
+            INSERT INTO public.message_hidden (user_id, message_id)
+            VALUES (v_uid, p_message_id)
+            ON CONFLICT (user_id, message_id) DO NOTHING;
+        END IF;
+    END IF;
+
+    RETURN jsonb_build_object(
+        'ok', true,
+        'message_id', p_message_id,
+        'for_everyone', COALESCE(p_for_everyone, false),
+        'storage_objects', v_storage
+    );
+END;
+$$;
+
 -- ----------------------------------------------------------------------------
 -- 5. Grant RPC Execute Permissions to Supabase API Roles
 -- ----------------------------------------------------------------------------
@@ -3024,3 +3372,5 @@ GRANT EXECUTE ON FUNCTION public.echat_get_file_download(TEXT, UUID)            
 GRANT EXECUTE ON FUNCTION public.echat_list_my_files(TEXT)                         TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.echat_delete_my_file(TEXT, UUID)                  TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.echat_set_typing(TEXT, UUID, INT, BOOLEAN)        TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.echat_recall_message(TEXT, BOOLEAN, BIGINT)       TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.echat_delete_message(TEXT, BOOLEAN, BIGINT, BOOLEAN) TO anon, authenticated;

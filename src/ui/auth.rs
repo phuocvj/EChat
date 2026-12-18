@@ -25,7 +25,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
 
     // Subtitle
     frame.render_widget(
-        Paragraph::new("Fast terminal chat powered by Supabase")
+        Paragraph::new("Fast terminal chat with love <3")
             .style(theme.muted)
             .alignment(Alignment::Center),
         Rect {

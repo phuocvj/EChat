@@ -12,8 +12,8 @@ use crate::crypto;
 use crate::media::{PreparedFile, PreparedImage, CHUNK_SIZE};
 use crate::models::{
     AuthSession, DeleteFileResponse, FileDownloadInfo, FriendActionResponse, JoinRoomResponse,
-    Message, MyFilesOverview, Overview, PrivateRoomActionResponse, RoomBanItem, RoomMemberItem,
-    RoomMessage, SearchUserItem, StorageReservation, UserIdentity,
+    Message, MessageActionResponse, MyFilesOverview, Overview, PrivateRoomActionResponse,
+    RoomBanItem, RoomMemberItem, RoomMessage, SearchUserItem, StorageReservation, UserIdentity,
 };
 
 #[derive(Debug, Clone)]
@@ -852,6 +852,62 @@ impl SupabaseClient {
             )
             .await?;
         Ok(())
+    }
+
+    pub async fn recall_message(
+        &self,
+        token: &str,
+        is_room: bool,
+        message_id: i64,
+    ) -> Result<MessageActionResponse> {
+        let res: MessageActionResponse = self
+            .rpc(
+                "echat_recall_message",
+                json!({
+                    "p_token": token,
+                    "p_is_room": is_room,
+                    "p_message_id": message_id
+                }),
+            )
+            .await?;
+        self.cleanup_storage_objects(&res.storage_objects).await;
+        Ok(res)
+    }
+
+    pub async fn delete_message(
+        &self,
+        token: &str,
+        is_room: bool,
+        message_id: i64,
+        for_everyone: bool,
+    ) -> Result<MessageActionResponse> {
+        let res: MessageActionResponse = self
+            .rpc(
+                "echat_delete_message",
+                json!({
+                    "p_token": token,
+                    "p_is_room": is_room,
+                    "p_message_id": message_id,
+                    "p_for_everyone": for_everyone
+                }),
+            )
+            .await?;
+        self.cleanup_storage_objects(&res.storage_objects).await;
+        Ok(res)
+    }
+
+    async fn cleanup_storage_objects(&self, objs: &[crate::models::StorageObjectRef]) {
+        for obj in objs {
+            let url = format!(
+                "{}/storage/v1/object/{}/{}",
+                self.base_url, obj.storage_bucket, obj.storage_path
+            );
+            let mut req = self.http.delete(&url).header("apikey", &self.anon_key);
+            if !self.anon_key.starts_with("sb_") {
+                req = req.header("Authorization", format!("Bearer {}", self.anon_key));
+            }
+            let _ = req.send().await;
+        }
     }
 
     pub async fn list_my_files(&self, token: &str) -> Result<MyFilesOverview> {

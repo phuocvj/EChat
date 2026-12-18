@@ -95,6 +95,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                     theme.status_select,
                     "↑/↓: select  Space/Enter/Click: toggle  t: test toast  Esc: close",
                 ),
+                Overlay::DeleteMessage => (
+                    "DELETE",
+                    theme.status_select,
+                    "1/2 hoặc ↑/↓: chọn phạm vi xóa  Enter/Click: xóa  Esc: hủy",
+                ),
                 Overlay::None => match app.chat_focus {
                     ChatFocus::Composer => ("INSERT", theme.status_input, ""),
                     ChatFocus::Sidebar => match app.sidebar_tab {
@@ -192,6 +197,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
 
     if !hints.is_empty() {
         spans.push(Span::styled(hints, theme.muted));
+    } else if let Some(tip) = app.hovered_action_hint {
+        spans.push(Span::styled(tip, theme.accent));
     }
 
     // In Chat screen, show a single ultra-clean clickable [ F1/? Chức năng ] pill on the right

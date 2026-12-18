@@ -125,7 +125,17 @@ pub enum Overlay {
     MyFiles,
     Settings,
     Confirm(ConfirmAction),
+    DeleteMessage,
     Help,
+}
+
+#[derive(Debug, Clone)]
+pub struct MessageActionTarget {
+    pub message_id: i64,
+    pub is_room: bool,
+    pub friend_id: Option<Uuid>,
+    pub room_id: Option<i32>,
+    pub preview: String,
 }
 
 #[derive(Debug, Clone)]
@@ -175,7 +185,12 @@ pub struct Hitboxes {
     pub chat_file_hitboxes: Vec<(Rect, Uuid)>,
     pub chat_msg_hitboxes: Vec<(Rect, String)>,
     pub chat_msg_reply_hitboxes: Vec<(Rect, ReplyTarget)>,
+    pub chat_recall_hitboxes: Vec<(Rect, MessageActionTarget)>,
+    pub chat_delete_hitboxes: Vec<(Rect, MessageActionTarget)>,
     pub btn_cancel_reply: Rect,
+    pub delete_btn_for_me: Rect,
+    pub delete_btn_for_all: Rect,
+    pub delete_btn_cancel: Rect,
     pub my_files_list_area: Rect,
     pub my_files_btn_download: Rect,
     pub my_files_btn_open: Rect,
@@ -272,6 +287,21 @@ pub enum BackendEvent {
     RoomMessageSent {
         room_id: i32,
         result: Result<RoomMessage, String>,
+    },
+    MessageRecalled {
+        is_room: bool,
+        friend_id: Option<Uuid>,
+        room_id: Option<i32>,
+        message_id: i64,
+        result: Result<(), String>,
+    },
+    MessageDeleted {
+        is_room: bool,
+        friend_id: Option<Uuid>,
+        room_id: Option<i32>,
+        message_id: i64,
+        for_everyone: bool,
+        result: Result<(), String>,
     },
     RoomMembersLoaded {
         room_id: i32,
@@ -489,6 +519,14 @@ pub struct App {
     last_typing_sent: Option<Instant>,
     last_typing_key_at: Option<Instant>,
     typing_target: Option<(Option<Uuid>, Option<i32>)>,
+
+    // Recall & Delete message state + live revision tracking + hover icons
+    pub delete_target: Option<MessageActionTarget>,
+    pub delete_choice: usize,
+    pub mouse_pos: Option<(u16, u16)>,
+    pub hovered_action_hint: Option<&'static str>,
+    dm_chat_revs: HashMap<Uuid, i64>,
+    room_chat_revs: HashMap<i32, i64>,
 }
 
 impl App {
@@ -624,6 +662,12 @@ impl App {
             last_typing_sent: None,
             last_typing_key_at: None,
             typing_target: None,
+            delete_target: None,
+            delete_choice: 0,
+            mouse_pos: None,
+            hovered_action_hint: None,
+            dm_chat_revs: HashMap::new(),
+            room_chat_revs: HashMap::new(),
         };
 
         // Attempt auto-resume only when BOTH DPAPI-protected token AND E2EE private key exist
@@ -1067,7 +1111,52 @@ impl App {
                         self.connected = true;
                         self.decrypt_overview(&mut overview);
                         self.check_overview_notifications(&overview);
+
+                        // Detect recall / delete-for-everyone mutations in any conversation via chat_rev
+                        let mut reload_active_dm: Option<Uuid> = None;
+                        let mut reload_active_room: Option<i32> = None;
+                        for f in &overview.friends {
+                            let prev = self.dm_chat_revs.insert(f.user_id, f.chat_rev);
+                            if let Some(prev_rev) = prev {
+                                if f.chat_rev > prev_rev {
+                                    if self.sidebar_tab == SidebarTab::Friends
+                                        && self.active_friend_id == Some(f.user_id)
+                                    {
+                                        reload_active_dm = Some(f.user_id);
+                                    } else {
+                                        self.messages_by_friend.remove(&f.user_id);
+                                    }
+                                }
+                            }
+                        }
+                        for r in overview.rooms.iter().chain(overview.private_rooms.iter()) {
+                            let prev = self.room_chat_revs.insert(r.id, r.chat_rev);
+                            if let Some(prev_rev) = prev {
+                                if r.chat_rev > prev_rev {
+                                    let is_active = match self.sidebar_tab {
+                                        SidebarTab::Rooms => self.active_room_id == Some(r.id),
+                                        SidebarTab::Private => {
+                                            self.active_private_room_id == Some(r.id)
+                                        }
+                                        SidebarTab::Friends => false,
+                                    };
+                                    if is_active {
+                                        reload_active_room = Some(r.id);
+                                    } else {
+                                        self.room_messages.remove(&r.id);
+                                    }
+                                }
+                            }
+                        }
+
                         self.overview = overview;
+
+                        if let Some(fid) = reload_active_dm {
+                            self.load_messages_for(fid, true);
+                        }
+                        if let Some(rid) = reload_active_room {
+                            self.load_room_messages_for(rid, true);
+                        }
 
                         // Keep selection synced with active_friend_id
                         if let Some(active_id) = self.active_friend_id {
@@ -1487,6 +1576,89 @@ impl App {
                 Err(e) => {
                     self.set_status(format!("Send failed: {e}"), true);
                 }
+            },
+            BackendEvent::MessageRecalled {
+                is_room,
+                friend_id,
+                room_id,
+                message_id,
+                result,
+            } => match result {
+                Ok(()) => {
+                    if is_room {
+                        if let Some(rid) = room_id {
+                            if let Some(list) = self.room_messages.get_mut(&rid) {
+                                for m in list.iter_mut() {
+                                    if m.id == message_id {
+                                        m.is_recalled = true;
+                                        m.content.clear();
+                                        m.attachments.clear();
+                                    }
+                                    if m.reply_to_id == Some(message_id) {
+                                        m.reply_to_recalled = true;
+                                        m.reply_to_content = Some(String::new());
+                                        m.reply_to_has_attachments = false;
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(fid) = friend_id {
+                        if let Some(list) = self.messages_by_friend.get_mut(&fid) {
+                            for m in list.iter_mut() {
+                                if m.id == message_id {
+                                    m.is_recalled = true;
+                                    m.content.clear();
+                                    m.attachments.clear();
+                                }
+                                if m.reply_to_id == Some(message_id) {
+                                    m.reply_to_recalled = true;
+                                    m.reply_to_content = Some(String::new());
+                                    m.reply_to_has_attachments = false;
+                                }
+                            }
+                        }
+                    }
+                    if self.replying_to.as_ref().is_some_and(|r| r.message_id == message_id) {
+                        self.replying_to = None;
+                    }
+                    self.chat_layout_cache.invalidate();
+                    self.set_status("✓ Đã thu hồi tin nhắn", false);
+                    self.trigger_poll();
+                }
+                Err(e) => self.set_status(format!("Thu hồi thất bại: {e}"), true),
+            },
+            BackendEvent::MessageDeleted {
+                is_room,
+                friend_id,
+                room_id,
+                message_id,
+                for_everyone,
+                result,
+            } => match result {
+                Ok(()) => {
+                    if is_room {
+                        if let Some(rid) = room_id {
+                            if let Some(list) = self.room_messages.get_mut(&rid) {
+                                list.retain(|m| m.id != message_id);
+                            }
+                        }
+                    } else if let Some(fid) = friend_id {
+                        if let Some(list) = self.messages_by_friend.get_mut(&fid) {
+                            list.retain(|m| m.id != message_id);
+                        }
+                    }
+                    if self.replying_to.as_ref().is_some_and(|r| r.message_id == message_id) {
+                        self.replying_to = None;
+                    }
+                    self.chat_layout_cache.invalidate();
+                    if for_everyone {
+                        self.set_status("✓ Đã xóa tin nhắn cho tất cả mọi người", false);
+                    } else {
+                        self.set_status("✓ Đã xóa tin nhắn ở phía bạn", false);
+                    }
+                    self.trigger_poll();
+                }
+                Err(e) => self.set_status(format!("Xóa tin nhắn thất bại: {e}"), true),
             },
             BackendEvent::RoomMembersLoaded { room_id, result } => {
                 if self.active_room().is_some_and(|r| r.id == room_id) {
@@ -2026,6 +2198,9 @@ impl App {
             self.room_loading_older.clear();
             self.chat_layout_cache.invalidate();
             self.replying_to = None;
+            self.delete_target = None;
+            self.dm_chat_revs.clear();
+            self.room_chat_revs.clear();
         }
         self.session = Some(session);
         self.screen = Screen::Chat;
@@ -2075,6 +2250,9 @@ impl App {
         self.room_loading_older.clear();
         self.chat_layout_cache.invalidate();
         self.replying_to = None;
+        self.delete_target = None;
+        self.dm_chat_revs.clear();
+        self.room_chat_revs.clear();
         self.last_chat_click = None;
         self.typing_active = false;
         self.last_typing_sent = None;
@@ -2344,6 +2522,10 @@ impl App {
             }
             Overlay::Settings => {
                 self.handle_settings_key(key);
+                return;
+            }
+            Overlay::DeleteMessage => {
+                self.handle_delete_message_key(key);
                 return;
             }
             Overlay::None => {}
@@ -4724,6 +4906,91 @@ impl App {
         self.set_status("✓ Đã gửi thông báo Tauri Toast ra góc màn hình Windows!", false);
     }
 
+    pub fn open_delete_message_overlay(&mut self, target: MessageActionTarget) {
+        self.delete_target = Some(target);
+        self.delete_choice = 0; // Default safe choice: "Xóa ở phía tôi"
+        self.overlay = Overlay::DeleteMessage;
+    }
+
+    fn handle_delete_message_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.delete_target = None;
+                self.overlay = Overlay::None;
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('k') | KeyCode::Tab => {
+                self.delete_choice = if self.delete_choice == 0 { 1 } else { 0 };
+            }
+            KeyCode::Char('1') => {
+                self.delete_choice = 0;
+            }
+            KeyCode::Char('2') => {
+                self.delete_choice = 1;
+            }
+            KeyCode::Enter => {
+                let for_everyone = self.delete_choice == 1;
+                if let Some(target) = self.delete_target.take() {
+                    self.overlay = Overlay::None;
+                    self.execute_delete_message(target, for_everyone);
+                } else {
+                    self.overlay = Overlay::None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn recall_message_target(&mut self, target: MessageActionTarget) {
+        let (Some(client), Some(session)) = (self.client.clone(), self.session.clone()) else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let is_room = target.is_room;
+        let friend_id = target.friend_id;
+        let room_id = target.room_id;
+        let message_id = target.message_id;
+        tokio::spawn(async move {
+            let result = client
+                .recall_message(&session.token, is_room, message_id)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendEvent::MessageRecalled {
+                is_room,
+                friend_id,
+                room_id,
+                message_id,
+                result,
+            });
+        });
+    }
+
+    pub fn execute_delete_message(&mut self, target: MessageActionTarget, for_everyone: bool) {
+        let (Some(client), Some(session)) = (self.client.clone(), self.session.clone()) else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let is_room = target.is_room;
+        let friend_id = target.friend_id;
+        let room_id = target.room_id;
+        let message_id = target.message_id;
+        tokio::spawn(async move {
+            let result = client
+                .delete_message(&session.token, is_room, message_id, for_everyone)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendEvent::MessageDeleted {
+                is_room,
+                friend_id,
+                room_id,
+                message_id,
+                for_everyone,
+                result,
+            });
+        });
+    }
+
     pub fn select_next_room(&mut self) {
         if self.overview.rooms.is_empty() {
             return;
@@ -5135,6 +5402,7 @@ impl App {
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
         let pos = (mouse.column, mouse.row);
+        self.mouse_pos = Some(pos);
         if mouse.kind == MouseEventKind::Down(MouseButton::Left)
             && rect_contains(self.hitboxes.status_update_badge, pos)
         {
@@ -5363,6 +5631,27 @@ impl App {
                 }
                 return;
             }
+            Overlay::DeleteMessage => {
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                    if rect_contains(self.hitboxes.delete_btn_for_me, pos) {
+                        self.delete_choice = 0;
+                        if let Some(target) = self.delete_target.take() {
+                            self.overlay = Overlay::None;
+                            self.execute_delete_message(target, false);
+                        }
+                    } else if rect_contains(self.hitboxes.delete_btn_for_all, pos) {
+                        self.delete_choice = 1;
+                        if let Some(target) = self.delete_target.take() {
+                            self.overlay = Overlay::None;
+                            self.execute_delete_message(target, true);
+                        }
+                    } else if rect_contains(self.hitboxes.delete_btn_cancel, pos) {
+                        self.delete_target = None;
+                        self.overlay = Overlay::None;
+                    }
+                }
+                return;
+            }
             Overlay::CreatePrivateRoom
             | Overlay::JoinPrivateRoom
             | Overlay::SetAnnouncement
@@ -5405,6 +5694,26 @@ impl App {
                     self.paste_from_system_clipboard();
                 } else if rect_contains(self.hitboxes.btn_cancel_reply, pos) {
                     self.replying_to = None;
+                } else if let Some((_, target)) = self
+                    .hitboxes
+                    .chat_recall_hitboxes
+                    .iter()
+                    .find(|(r, _)| rect_contains(*r, pos))
+                    .cloned()
+                {
+                    self.chat_selection = None;
+                    self.chat_drag_anchor = None;
+                    self.recall_message_target(target);
+                } else if let Some((_, target)) = self
+                    .hitboxes
+                    .chat_delete_hitboxes
+                    .iter()
+                    .find(|(r, _)| rect_contains(*r, pos))
+                    .cloned()
+                {
+                    self.chat_selection = None;
+                    self.chat_drag_anchor = None;
+                    self.open_delete_message_overlay(target);
                 } else if rect_contains(self.hitboxes.chat_messages_inner, pos) {
                     // Begin potential text drag selection; simple click handled on MouseUp
                     self.chat_drag_anchor = Some(pos);
@@ -5482,9 +5791,25 @@ impl App {
                             return;
                         }
                     }
-                    // Simple click without dragging: check image / file hitboxes
+                    // Simple click without dragging: check inline Recall / Delete / Image / File hitboxes
                     self.chat_selection = None;
-                    if let Some((_, att_id)) = self
+                    if let Some((_, target)) = self
+                        .hitboxes
+                        .chat_recall_hitboxes
+                        .iter()
+                        .find(|(r, _)| rect_contains(*r, pos))
+                        .cloned()
+                    {
+                        self.recall_message_target(target);
+                    } else if let Some((_, target)) = self
+                        .hitboxes
+                        .chat_delete_hitboxes
+                        .iter()
+                        .find(|(r, _)| rect_contains(*r, pos))
+                        .cloned()
+                    {
+                        self.open_delete_message_overlay(target);
+                    } else if let Some((_, att_id)) = self
                         .hitboxes
                         .chat_image_hitboxes
                         .iter()
