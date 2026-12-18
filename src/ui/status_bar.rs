@@ -7,8 +7,10 @@ use ratatui::{
 
 use crate::app::{App, ChatFocus, Overlay, Screen, SidebarTab, UpdateState};
 use crate::config::ChatUiStyle;
+use crate::ui::exabind::{self, palette};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
+    exabind::fill_surface(frame, area, palette::CANVAS_BG);
     let theme = &app.theme;
     app.hitboxes.status_update_badge = Rect::default();
     app.hitboxes.status_notify_badge = Rect::default();
@@ -31,7 +33,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             Screen::Auth => (
                 "AUTH",
                 theme.status_input,
-                "Tab: field  F2: Login/Register  Enter: submit  F1: server  F3: update",
+                if cfg!(target_os = "macos") {
+                    "Tab: ô nhập  Ctrl+T: Login/Register  Enter: gửi  Ctrl+S: server  Ctrl+U: update"
+                } else {
+                    "Tab: field  F2: Login/Register  Enter: submit  F1: server  F3: update"
+                },
             ),
             Screen::Chat => match &app.overlay {
                 Overlay::Effects(_) => ("HIỆU ỨNG", theme.status_select, "↑/↓: chọn   Enter/Click: áp dụng   Esc: đóng"),
@@ -74,27 +80,43 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 Overlay::SendImages => (
                     "PHOTOS",
                     theme.status_input,
-                    "Ctrl+O: pick up to 9 photos  Del: remove  Enter: send  Esc: cancel",
+                    if cfg!(target_os = "macos") {
+                        "Ctrl+O: chọn tối đa 9 ảnh  ⌫/Ctrl+D: bỏ  Enter: gửi  Esc: huỷ"
+                    } else {
+                        "Ctrl+O: pick up to 9 photos  Del: remove  Enter: send  Esc: cancel"
+                    },
                 ),
                 Overlay::ImageViewer => (
                     "GALLERY",
                     theme.status_select,
-                    "←/→: prev/next  Space: HD  d: download original  D: all  o: open  Esc: close",
+                    "+/-/Click: zoom  0: 100%  ←/→: đổi ảnh/pan  d: tải gốc  D: tải tất cả  o: mở ngoài  Esc: đóng",
                 ),
                 Overlay::SendFiles => (
                     "FILES",
                     theme.status_input,
-                    "Ctrl+O: pick docs (max 5)  Del: remove  Enter: send  Esc: cancel",
+                    if cfg!(target_os = "macos") {
+                        "Ctrl+O: chọn file (tối đa 5)  ⌫/Ctrl+D: bỏ  Enter: gửi  Esc: huỷ"
+                    } else {
+                        "Ctrl+O: pick docs (max 5)  Del: remove  Enter: send  Esc: cancel"
+                    },
                 ),
                 Overlay::MyFiles => (
                     "STORAGE",
                     theme.status_select,
-                    "↑/↓: select  x/Del: delete & free space  d: download  o: open  r: refresh  Esc: close",
+                    if cfg!(target_os = "macos") {
+                        "↑/↓: chọn  x/⌫: xóa dọn bộ nhớ  d: tải  o: mở  r: làm mới  Esc: đóng"
+                    } else {
+                        "↑/↓: select  x/Del: delete & free space  d: download  o: open  r: refresh  Esc: close"
+                    },
                 ),
                 Overlay::Settings => (
                     "SETTINGS",
                     theme.status_select,
-                    "↑/↓: select  Space/Enter/Click: toggle  t: test toast  Esc: close",
+                    if cfg!(target_os = "macos") {
+                        "↑/↓: chọn  Space/Enter/Click: bật/tắt  t: gửi thử  Esc: đóng"
+                    } else {
+                        "↑/↓: select  Space/Enter/Click: toggle  t: test toast  Esc: close"
+                    },
                 ),
                 Overlay::DeleteMessage => (
                     "DELETE",
@@ -202,9 +224,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         spans.push(Span::styled(tip, theme.accent));
     }
 
-    // In Chat screen, show a single ultra-clean clickable [ F1/? Chức năng ] pill on the right
+    // In Chat screen, show a single ultra-clean clickable help pill on the right
     if app.screen == Screen::Chat && !app.show_update_modal {
-        let help_label = " [F1/?: Chức năng] ";
+        let help_label = if cfg!(target_os = "macos") {
+            " [?: Chức năng] "
+        } else {
+            " [F1/?: Chức năng] "
+        };
         let help_span = Span::styled(help_label, theme.key);
         let help_w = help_span.width() as u16;
         if area.width > help_w + 4 {

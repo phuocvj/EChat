@@ -21,15 +21,19 @@ pub const BUILTIN_GITHUB_REPO: &str = match option_env!("ECHAT_DEFAULT_GITHUB_RE
     None => "",
 };
 
+pub const BUILTIN_ROOM_KDF_DOMAIN: &str = crypto::BUILTIN_ROOM_KDF_DOMAIN;
+
 /// Server configuration (`config.toml` / `echat.toml`).
-/// Notice: session tokens are NEVER stored here; they live encrypted in `%APPDATA%\echat\session.toml`.
+/// Notice: session tokens are NEVER stored here; they live encrypted in the per-user session store.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppConfig {
     pub supabase_url: String,
     pub supabase_anon_key: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub github_repo: String,
-    /// Legacy plaintext fields read only for one-time migration into DPAPI session store,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub room_kdf_domain: String,
+    /// Legacy plaintext fields read only for one-time migration into encrypted session store,
     /// and never serialized back out.
     #[serde(default, skip_serializing)]
     saved_token: Option<String>,
@@ -150,6 +154,17 @@ impl AppConfig {
             None
         }
     }
+
+    pub fn effective_room_kdf_domain(&self) -> &str {
+        let configured = self.room_kdf_domain.trim();
+        if !configured.is_empty() {
+            configured
+        } else if !BUILTIN_ROOM_KDF_DOMAIN.trim().is_empty() {
+            BUILTIN_ROOM_KDF_DOMAIN.trim()
+        } else {
+            crypto::DEFAULT_ROOM_KDF_DOMAIN
+        }
+    }
 }
 
 /// Private per-user directory (`%APPDATA%\echat`), separated from `echat.exe`
@@ -238,6 +253,10 @@ fn load_dotenv_fallback(cfg: &mut AppConfig) {
                         cfg.supabase_url = val;
                     } else if key == "SUPABASE_ANON_KEY" && cfg.supabase_anon_key.is_empty() {
                         cfg.supabase_anon_key = val;
+                    } else if (key == "ECHAT_ROOM_KDF_DOMAIN" || key == "ROOM_KDF_DOMAIN")
+                        && cfg.room_kdf_domain.is_empty()
+                    {
+                        cfg.room_kdf_domain = val;
                     }
                 }
             }
@@ -250,6 +269,7 @@ pub fn load_config(
     cli_url: Option<String>,
     cli_key: Option<String>,
     cli_repo: Option<String>,
+    cli_room_domain: Option<String>,
 ) -> (AppConfig, PathBuf, SavedSession) {
     let path = resolve_config_path(cli_path);
     let mut cfg = if path.exists() {
@@ -283,6 +303,9 @@ pub fn load_config(
     if cfg.github_repo.trim().is_empty() && !BUILTIN_GITHUB_REPO.trim().is_empty() {
         cfg.github_repo = BUILTIN_GITHUB_REPO.trim().to_string();
     }
+    if cfg.room_kdf_domain.trim().is_empty() && !BUILTIN_ROOM_KDF_DOMAIN.trim().is_empty() {
+        cfg.room_kdf_domain = BUILTIN_ROOM_KDF_DOMAIN.trim().to_string();
+    }
 
     if let Ok(env_url) = std::env::var("SUPABASE_URL") {
         if !env_url.trim().is_empty() {
@@ -299,6 +322,13 @@ pub fn load_config(
             cfg.github_repo = env_repo;
         }
     }
+    if let Ok(env_domain) = std::env::var("ECHAT_ROOM_KDF_DOMAIN")
+        .or_else(|_| std::env::var("ROOM_KDF_DOMAIN"))
+    {
+        if !env_domain.trim().is_empty() {
+            cfg.room_kdf_domain = env_domain.trim().to_string();
+        }
+    }
 
     if let Some(url) = cli_url {
         cfg.supabase_url = url;
@@ -308,6 +338,11 @@ pub fn load_config(
     }
     if let Some(repo) = cli_repo {
         cfg.github_repo = repo;
+    }
+    if let Some(domain) = cli_room_domain {
+        if !domain.trim().is_empty() {
+            cfg.room_kdf_domain = domain.trim().to_string();
+        }
     }
 
     let session = load_session();
@@ -386,6 +421,11 @@ pub fn save_session(
     let text = toml::to_string_pretty(&sf).context("Failed to serialize session")?;
     fs::write(&path, text)
         .with_context(|| format!("Failed to write session to {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
     Ok(())
 }
 

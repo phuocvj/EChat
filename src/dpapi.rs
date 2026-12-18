@@ -1,6 +1,9 @@
 use anyhow::{anyhow, Result};
 
+#[cfg(windows)]
 const PREFIX: &str = "dpapi:";
+#[cfg(not(windows))]
+const LOCAL_PREFIX: &str = "local:";
 const ENTROPY: &[u8] = b"EChat-Session-DPAPI-v1";
 
 #[cfg(windows)]
@@ -132,7 +135,99 @@ mod win {
     }
 }
 
-/// Encrypts a secret string using Windows DPAPI (bound to the current Windows user & machine).
+#[cfg(not(windows))]
+mod unix_local {
+    use aes_gcm::{
+        aead::{Aead, KeyInit},
+        Aes256Gcm, Nonce,
+    };
+    use anyhow::{anyhow, Result};
+    use pbkdf2::pbkdf2_hmac;
+    use rand::rngs::OsRng;
+    use rand::RngCore;
+    use sha2::Sha256;
+
+    use super::ENTROPY;
+
+    fn machine_identity() -> String {
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = std::process::Command::new("/usr/sbin/ioreg")
+                .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+                .output()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if line.contains("IOPlatformUUID") {
+                        if let Some((_, rhs)) = line.split_once('=') {
+                            let uuid = rhs.trim().trim_matches('"');
+                            if !uuid.is_empty() {
+                                return uuid.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+                if let Ok(id) = std::fs::read_to_string(path) {
+                    let trimmed = id.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_string();
+                    }
+                }
+            }
+        }
+        String::new()
+    }
+
+    fn derive_local_key() -> [u8; 32] {
+        let user = std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .unwrap_or_default();
+        let home = std::env::var("HOME").unwrap_or_default();
+        let machine = machine_identity();
+        let material = format!("echat-local-v1::{machine}::{user}::{home}");
+        let mut key = [0u8; 32];
+        pbkdf2_hmac::<Sha256>(material.as_bytes(), ENTROPY, 10_000, &mut key);
+        key
+    }
+
+    pub fn protect(plain: &[u8]) -> Result<Vec<u8>> {
+        let key = derive_local_key();
+        let cipher = Aes256Gcm::new_from_slice(&key)
+            .map_err(|_| anyhow!("Failed to initialize local session cipher"))?;
+        let mut nonce_bytes = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ciphertext = cipher
+            .encrypt(nonce, plain)
+            .map_err(|_| anyhow!("Failed to encrypt local session secret"))?;
+        let mut out = Vec::with_capacity(12 + ciphertext.len());
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&ciphertext);
+        Ok(out)
+    }
+
+    pub fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
+        if data.len() < 12 + 16 {
+            return Err(anyhow!("Local session ciphertext is truncated"));
+        }
+        let key = derive_local_key();
+        let cipher = Aes256Gcm::new_from_slice(&key)
+            .map_err(|_| anyhow!("Failed to initialize local session cipher"))?;
+        let (nonce_bytes, ciphertext) = data.split_at(12);
+        let nonce = Nonce::from_slice(nonce_bytes);
+        cipher
+            .decrypt(nonce, ciphertext)
+            .map_err(|_| anyhow!("Local session decryption failed (wrong user/machine or corrupted)"))
+    }
+}
+
+/// Encrypts a secret string bound to the current OS user & machine
+/// (Windows DPAPI on Windows; AES-256-GCM bound to user + machine UUID on macOS/Unix).
 pub fn protect_string(plain: &str) -> Result<String> {
     #[cfg(windows)]
     {
@@ -141,11 +236,12 @@ pub fn protect_string(plain: &str) -> Result<String> {
     }
     #[cfg(not(windows))]
     {
-        Ok(plain.to_string())
+        let cipher = unix_local::protect(plain.as_bytes())?;
+        Ok(format!("{LOCAL_PREFIX}{}", hex_encode(&cipher)))
     }
 }
 
-/// Decrypts a DPAPI-protected string produced by `protect_string`.
+/// Decrypts a protected string produced by `protect_string`.
 pub fn unprotect_string(encoded: &str) -> Result<String> {
     #[cfg(windows)]
     {
@@ -158,7 +254,12 @@ pub fn unprotect_string(encoded: &str) -> Result<String> {
     }
     #[cfg(not(windows))]
     {
-        Ok(encoded.to_string())
+        let hex_part = encoded
+            .strip_prefix(LOCAL_PREFIX)
+            .ok_or_else(|| anyhow!("Missing local session encryption prefix"))?;
+        let cipher = hex_decode(hex_part)?;
+        let plain = unix_local::unprotect(&cipher)?;
+        String::from_utf8(plain).map_err(|e| anyhow!("Invalid UTF-8 in decrypted token: {e}"))
     }
 }
 
@@ -202,10 +303,13 @@ mod tests {
     #[test]
     fn dpapi_round_trip() {
         let secret = "2a4fb796ac639e9d1a910b80ab61e21b87a62be6d17663e2fe8759b2d5ce152f";
-        let encrypted = protect_string(secret).expect("DPAPI protect should succeed");
+        let encrypted = protect_string(secret).expect("Session protect should succeed");
+        #[cfg(windows)]
         assert!(encrypted.starts_with("dpapi:"));
+        #[cfg(not(windows))]
+        assert!(encrypted.starts_with("local:"));
         assert!(!encrypted.contains(secret));
-        let decrypted = unprotect_string(&encrypted).expect("DPAPI unprotect should succeed");
+        let decrypted = unprotect_string(&encrypted).expect("Session unprotect should succeed");
         assert_eq!(decrypted, secret);
     }
 

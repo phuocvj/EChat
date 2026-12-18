@@ -1,24 +1,26 @@
 use ratatui::{
     layout::{Alignment, Rect},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::Paragraph,
     Frame,
 };
 
 use crate::app::{App, SetupField};
+use crate::ui::exabind::{self, palette};
 use crate::ui::{centered_rect, render_input_line};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = &app.theme;
     let popup = centered_rect(68, 17, area);
-    frame.render_widget(Clear, popup);
-
-    let block = Block::default()
-        .title(" EChat • Supabase Server Setup ")
-        .borders(Borders::ALL)
-        .border_style(theme.border);
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let inner = exabind::render_panel(
+        frame,
+        popup,
+        "EChat • Supabase Server Setup",
+        palette::AQUA,
+        true,
+        true,
+        0.0,
+    );
 
     let x = inner.x + 2;
     let w = inner.width.saturating_sub(4);
@@ -55,16 +57,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     app.hitboxes.setup_url_field = url_rect;
     let url_focused = app.setup_field == SetupField::Url;
-    let url_block = Block::default()
-        .title(" Supabase Project URL ")
-        .borders(Borders::ALL)
-        .border_style(if url_focused {
-            theme.border
-        } else {
-            theme.border_inactive
-        });
-    let url_inner = url_block.inner(url_rect);
-    frame.render_widget(url_block, url_rect);
+    let url_inner = exabind::render_sub_box(
+        frame,
+        url_rect,
+        "Supabase Project URL",
+        palette::SKY,
+        url_focused,
+        0.2,
+    );
     frame.render_widget(
         Paragraph::new(render_input_line(
             &app.setup_url,
@@ -86,16 +86,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     app.hitboxes.setup_key_field = key_rect;
     let key_focused = app.setup_field == SetupField::AnonKey;
-    let key_block = Block::default()
-        .title(" Supabase Anon Public Key ")
-        .borders(Borders::ALL)
-        .border_style(if key_focused {
-            theme.border
-        } else {
-            theme.border_inactive
-        });
-    let key_inner = key_block.inner(key_rect);
-    frame.render_widget(key_block, key_rect);
+    let key_inner = exabind::render_sub_box(
+        frame,
+        key_rect,
+        "Supabase Anon Public Key",
+        palette::MINT,
+        key_focused,
+        0.5,
+    );
     frame.render_widget(
         Paragraph::new(render_input_line(
             &app.setup_key,

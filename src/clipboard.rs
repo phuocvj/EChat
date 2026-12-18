@@ -12,8 +12,7 @@ pub enum ClipboardContent {
     Empty,
 }
 
-/// Copy UTF-8 text (including Vietnamese & emojis) directly to the Windows clipboard
-/// using native Win32 `CF_UNICODETEXT` API with zero external dependencies.
+/// Copy UTF-8 text (including Vietnamese & emojis) directly to the OS clipboard.
 pub fn copy_text(text: &str) -> Result<()> {
     if text.is_empty() {
         return Err(anyhow!("Không có nội dung để copy"));
@@ -22,26 +21,34 @@ pub fn copy_text(text: &str) -> Result<()> {
     {
         win::set_clipboard_unicode(text)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_clipboard_unicode(text)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = text;
-        Err(anyhow!("Clipboard chỉ hỗ trợ trên Windows"))
+        Err(anyhow!("Clipboard chưa hỗ trợ trên hệ điều hành này"))
     }
 }
 
-/// Read files (`CF_HDROP`), images (`PNG` / `CF_DIB`), or text (`CF_UNICODETEXT`)
-/// directly from the Windows clipboard.
+/// Read files, images (PNG/TIFF/DIB), or UTF-8 text directly from the OS clipboard.
 pub fn read_clipboard() -> ClipboardContent {
     #[cfg(windows)]
     {
         win::read_clipboard_windows()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::read_clipboard_macos()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         ClipboardContent::Empty
     }
 }
 
+#[cfg(any(windows, test))]
 pub fn encode_utf16_nul(text: &str) -> Vec<u16> {
     // Normalize bare `\n` to Windows `\r\n` for seamless pasting into Notepad/Word/Excel
     let mut wide = Vec::with_capacity(text.len() + 4);
@@ -62,6 +69,7 @@ pub fn encode_utf16_nul(text: &str) -> Vec<u16> {
 
 /// Wrap raw Windows `CF_DIB` bytes with a standard 14-byte `BITMAPFILEHEADER`
 /// so the `image` crate can decode it losslessly.
+#[cfg(any(windows, test))]
 pub fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
     if dib.len() < 40 {
         return None;
@@ -332,6 +340,165 @@ mod win {
             CloseClipboard();
             ClipboardContent::Empty
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::ClipboardContent;
+    use anyhow::{anyhow, Result};
+    use chrono::Local;
+    use std::fs;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    pub fn set_clipboard_unicode(text: &str) -> Result<()> {
+        let mut child = Command::new("/usr/bin/pbcopy")
+            .env("LANG", "en_US.UTF-8")
+            .env("LC_ALL", "en_US.UTF-8")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| anyhow!("Không thể gọi pbcopy: {e}"))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| anyhow!("Không thể ghi vào clipboard macOS: {e}"))?;
+        }
+        let status = child
+            .wait()
+            .map_err(|e| anyhow!("Lỗi chờ pbcopy hoàn tất: {e}"))?;
+        if !status.success() {
+            return Err(anyhow!("pbcopy thất bại (mã lỗi {:?})", status.code()));
+        }
+        Ok(())
+    }
+
+    pub fn read_clipboard_macos() -> ClipboardContent {
+        let tmp_img = std::env::temp_dir().join(format!(
+            "echat_clip_{}_{}.png",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+
+        let jxa = r#"
+ObjC.import("AppKit");
+ObjC.import("Foundation");
+function run(argv) {
+  const imgOutPath = argv[0];
+  const pb = $.NSPasteboard.generalPasteboard;
+  if (!pb || pb.isNil()) {
+    return "TEXT";
+  }
+
+  // 1. Priority: Files copied from Finder (public.file-url)
+  const items = pb.pasteboardItems;
+  if (items && !items.isNil() && items.count > 0) {
+    const out = [];
+    for (let i = 0; i < items.count; i++) {
+      const item = items.objectAtIndex(i);
+      const urlStr = item.stringForType($.NSPasteboardTypeFileURL);
+      if (urlStr && !urlStr.isNil()) {
+        const u = $.NSURL.URLWithString(urlStr);
+        if (u && !u.isNil()) {
+          const resolved = (u.filePathURL && !u.filePathURL.isNil()) ? u.filePathURL : u;
+          if (resolved && !resolved.isNil() && resolved.isFileURL) {
+            const p = ObjC.unwrap(resolved.path);
+            if (p) out.push(p);
+          }
+        }
+      }
+    }
+    if (out.length > 0) {
+      return "FILES\n" + out.join("\n");
+    }
+  }
+
+  // 2. Priority: Direct PNG image in clipboard
+  const pngData = pb.dataForType($.NSPasteboardTypePNG);
+  if (pngData && !pngData.isNil() && pngData.length > 8) {
+    if (pngData.writeToFileAtomically(imgOutPath, true)) {
+      return "IMAGE_PNG";
+    }
+  }
+
+  // 3. Priority: TIFF image (screenshots / Copy Image) -> lossless PNG
+  const tiffData = pb.dataForType($.NSPasteboardTypeTIFF);
+  if (tiffData && !tiffData.isNil() && tiffData.length > 8) {
+    const rep = $.NSBitmapImageRep.imageRepWithData(tiffData);
+    if (rep && !rep.isNil()) {
+      const converted = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
+      if (converted && !converted.isNil() && converted.length > 8) {
+        if (converted.writeToFileAtomically(imgOutPath, true)) {
+          return "IMAGE_TIFF";
+        }
+      }
+    }
+  }
+
+  return "TEXT";
+}
+"#;
+
+        if let Ok(output) = Command::new("/usr/bin/osascript")
+            .args(["-l", "JavaScript", "-e", jxa])
+            .arg(&tmp_img)
+            .stderr(Stdio::null())
+            .output()
+        {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let trimmed = stdout.trim_end_matches(&['\r', '\n'][..]);
+                if let Some(rest) = trimmed.strip_prefix("FILES\n") {
+                    let paths: Vec<PathBuf> = rest
+                        .lines()
+                        .map(|l| PathBuf::from(l.trim()))
+                        .filter(|p| p.is_file())
+                        .collect();
+                    let _ = fs::remove_file(&tmp_img);
+                    if !paths.is_empty() {
+                        return ClipboardContent::Files(paths);
+                    }
+                } else if trimmed == "IMAGE_PNG" || trimmed == "IMAGE_TIFF" {
+                    let bytes = fs::read(&tmp_img).ok();
+                    let _ = fs::remove_file(&tmp_img);
+                    if let Some(bytes) = bytes.filter(|b| b.len() > 8) {
+                        let prefix = if trimmed == "IMAGE_TIFF" {
+                            "screenshot"
+                        } else {
+                            "clipboard"
+                        };
+                        let fname =
+                            format!("{prefix}_{}.png", Local::now().format("%Y%m%d_%H%M%S"));
+                        return ClipboardContent::Image {
+                            filename: fname,
+                            bytes,
+                        };
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_file(&tmp_img);
+
+        // 4. Fallback: UTF-8 text via pbpaste
+        if let Ok(output) = Command::new("/usr/bin/pbpaste")
+            .env("LANG", "en_US.UTF-8")
+            .env("LC_ALL", "en_US.UTF-8")
+            .stderr(Stdio::null())
+            .output()
+        {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout).into_owned();
+                if !text.is_empty() {
+                    return ClipboardContent::Text(text);
+                }
+            }
+        }
+
+        ClipboardContent::Empty
     }
 }
 

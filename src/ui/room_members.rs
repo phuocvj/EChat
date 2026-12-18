@@ -2,42 +2,37 @@ use chrono::Local;
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::Paragraph,
     Frame,
 };
 
 use crate::app::{App, MembersTab};
 use crate::ui::centered_rect;
+use crate::ui::exabind::{self, palette};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = &app.theme;
     let is_owner = app.active_room().is_some_and(|r| r.is_owner);
     let popup = centered_rect(68, 19, area);
-    frame.render_widget(Clear, popup);
 
     let title = match app.active_room() {
         Some(r) => {
             if let Some(code) = &r.invite_code {
                 format!(
-                    " {} [Mã: {}] • {}/{} TV ({} online) ",
+                    "{} [Mã: {}] • {}/{} TV ({} online)",
                     r.name, code, r.member_count, r.max_members, r.online_count
                 )
             } else {
                 format!(
-                    " {} • {}/{} thành viên ({} online) ",
+                    "{} • {}/{} thành viên ({} online)",
                     r.name, r.member_count, r.max_members, r.online_count
                 )
             }
         }
-        None => " Thành viên phòng ".to_string(),
+        None => "Thành viên phòng".to_string(),
     };
 
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(theme.border);
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let inner = exabind::render_panel(frame, popup, &title, palette::SKY, true, true, 0.25);
 
     let (list_area, footer_area) = if is_owner {
         let [tabs_area, sep_area, list, footer] = Layout::vertical([

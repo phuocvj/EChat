@@ -12,8 +12,9 @@ use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 pub const CIPHER_PREFIX: &str = "E2E1:";
+pub const DEFAULT_ROOM_KDF_DOMAIN: &str = "echat-e2ee-v1-room-domain::v1";
+pub const BUILTIN_ROOM_KDF_DOMAIN: &str = env!("ECHAT_ROOM_KDF_DOMAIN");
 const PBKDF2_ROUNDS: u32 = 200_000;
-const ROOM_KDF_DOMAIN: &[u8] = env!("ECHAT_ROOM_KDF_DOMAIN").as_bytes();
 const DM_KDF_DOMAIN: &[u8] = b"echat-e2ee-v1-dm-ecdh";
 
 #[derive(Debug, Clone)]
@@ -148,20 +149,39 @@ pub fn derive_dm_key(
 }
 
 /// Per-room 256-bit AES-GCM key derived from the room's unique random seed, room ID,
-/// private invite code (if private), and client-side E2EE domain key.
-pub fn derive_room_key(room_id: i32, room_key_seed: &str, invite_code: Option<&str>) -> [u8; 32] {
+/// private invite code (if private), and configured E2EE room KDF domain.
+pub fn derive_room_key_with_domain(
+    domain: &str,
+    room_id: i32,
+    room_key_seed: &str,
+    invite_code: Option<&str>,
+) -> [u8; 32] {
+    let effective_domain = {
+        let trimmed = domain.trim();
+        if trimmed.is_empty() {
+            DEFAULT_ROOM_KDF_DOMAIN
+        } else {
+            trimmed
+        }
+    };
     let mut hasher = Sha256::new();
-    hasher.update(ROOM_KDF_DOMAIN);
+    hasher.update(effective_domain.as_bytes());
     hasher.update(room_id.to_be_bytes());
     hasher.update(room_key_seed.trim().as_bytes());
-    if let Some(code) = invite_code {
+    if let Some(code) = invite_code.map(str::trim).filter(|c| !c.is_empty()) {
         hasher.update(b"::");
-        hasher.update(code.trim().to_ascii_uppercase().as_bytes());
+        hasher.update(code.to_ascii_uppercase().as_bytes());
     }
     let digest = hasher.finalize();
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
     out
+}
+
+/// Per-room 256-bit AES-GCM key using the build-time embedded room KDF domain.
+#[cfg(test)]
+pub fn derive_room_key(room_id: i32, room_key_seed: &str, invite_code: Option<&str>) -> [u8; 32] {
+    derive_room_key_with_domain(BUILTIN_ROOM_KDF_DOMAIN, room_id, room_key_seed, invite_code)
 }
 
 /// Encrypt a UTF-8 message string with AES-256-GCM + fresh random 96-bit nonce.
@@ -186,28 +206,60 @@ pub fn encrypt_text(key: &[u8; 32], plaintext: &str) -> Result<String> {
 }
 
 /// Decrypt an `E2E1:...` message payload using AES-256-GCM.
-/// Returns a readable lock notice if the ciphertext is corrupted or the key doesn't match.
-pub fn decrypt_text(key: &[u8; 32], payload: &str) -> String {
+/// Returns `Ok(plaintext)` or `Err(user_facing_notice)` if corrupted or key mismatch.
+pub fn try_decrypt_text(key: &[u8; 32], payload: &str) -> std::result::Result<String, &'static str> {
     if payload.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     let Some(b64) = payload.strip_prefix(CIPHER_PREFIX) else {
-        return payload.to_string();
+        return Ok(payload.to_string());
     };
     let Ok(raw) = B64.decode(b64.trim()) else {
-        return "🔒 [Tin nhắn mã hóa bị lỗi định dạng]".to_string();
+        return Err("🔒 [Tin nhắn mã hóa bị lỗi định dạng]");
     };
     if raw.len() < 12 + 16 {
-        return "🔒 [Tin nhắn mã hóa bị hỏng]".to_string();
+        return Err("🔒 [Tin nhắn mã hóa bị hỏng]");
     }
     let Ok(cipher) = Aes256Gcm::new_from_slice(key) else {
-        return "🔒 [Lỗi khóa giải mã]".to_string();
+        return Err("🔒 [Lỗi khóa giải mã]");
     };
     let (nonce_bytes, ct) = raw.split_at(12);
     match cipher.decrypt(Nonce::from_slice(nonce_bytes), ct) {
-        Ok(pt) => String::from_utf8(pt)
-            .unwrap_or_else(|_| "🔒 [Nội dung không phải UTF-8 hợp lệ]".to_string()),
-        Err(_) => "🔒 [Không thể giải mã tin nhắn]".to_string(),
+        Ok(pt) => Ok(String::from_utf8(pt)
+            .unwrap_or_else(|_| "🔒 [Nội dung không phải UTF-8 hợp lệ]".to_string())),
+        Err(_) => Err("🔒 [Không thể giải mã tin nhắn]"),
+    }
+}
+
+/// Decrypt an `E2E1:...` message payload using AES-256-GCM.
+/// Returns a readable lock notice if the ciphertext is corrupted or the key doesn't match.
+pub fn decrypt_text(key: &[u8; 32], payload: &str) -> String {
+    match try_decrypt_text(key, payload) {
+        Ok(text) => text,
+        Err(notice) => notice.to_string(),
+    }
+}
+
+/// Decrypt an `E2E1:...` room payload with a primary key and optional fallback key (e.g. default domain).
+pub fn decrypt_room_text(
+    primary_key: &[u8; 32],
+    fallback_key: Option<&[u8; 32]>,
+    payload: &str,
+) -> String {
+    match try_decrypt_text(primary_key, payload) {
+        Ok(text) => text,
+        Err(err) => {
+            if let Some(fb) = fallback_key {
+                if let Ok(text) = try_decrypt_text(fb, payload) {
+                    return text;
+                }
+            }
+            if err == "🔒 [Không thể giải mã tin nhắn]" {
+                "🔒 [Không thể giải mã tin nhắn — kiểm tra room_kdf_domain]".to_string()
+            } else {
+                err.to_string()
+            }
+        }
     }
 }
 
@@ -288,5 +340,28 @@ mod tests {
         let wrong_key = derive_room_key(1001, "otherSeed", Some("A7K9P2"));
         let enc2 = encrypt_text(&key, plain).unwrap();
         assert_ne!(decrypt_text(&wrong_key, &enc2), plain);
+    }
+
+    #[test]
+    fn room_custom_domain_and_default_fallback_decrypt() {
+        let custom_key =
+            derive_room_key_with_domain("custom-secret-domain::v2", 1, "seed123", None);
+        let default_key =
+            derive_room_key_with_domain(DEFAULT_ROOM_KDF_DOMAIN, 1, "seed123", None);
+        assert_ne!(custom_key, default_key);
+
+        let custom_msg = encrypt_text(&custom_key, "Tin nhắn custom domain").unwrap();
+        let default_msg = encrypt_text(&default_key, "Tin nhắn default domain").unwrap();
+
+        assert_eq!(
+            decrypt_room_text(&custom_key, Some(&default_key), &custom_msg),
+            "Tin nhắn custom domain"
+        );
+        assert_eq!(
+            decrypt_room_text(&custom_key, Some(&default_key), &default_msg),
+            "Tin nhắn default domain"
+        );
+        let failed = decrypt_room_text(&default_key, None, &custom_msg);
+        assert!(failed.contains("room_kdf_domain"));
     }
 }

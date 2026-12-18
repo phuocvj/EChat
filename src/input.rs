@@ -371,6 +371,100 @@ impl TextInput {
         self.cursor = self.char_len();
     }
 
+    fn word_left_target(&self, from: usize) -> usize {
+        let chars: Vec<char> = self.value.chars().collect();
+        let mut idx = from.min(chars.len());
+        while idx > 0 && !chars[idx - 1].is_alphanumeric() {
+            idx -= 1;
+        }
+        while idx > 0 && chars[idx - 1].is_alphanumeric() {
+            idx -= 1;
+        }
+        idx
+    }
+
+    fn word_right_target(&self, from: usize) -> usize {
+        let chars: Vec<char> = self.value.chars().collect();
+        let len = chars.len();
+        let mut idx = from.min(len);
+        while idx < len && !chars[idx].is_alphanumeric() {
+            idx += 1;
+        }
+        while idx < len && chars[idx].is_alphanumeric() {
+            idx += 1;
+        }
+        idx
+    }
+
+    pub fn move_word_left(&mut self) {
+        let base = if let Some((lo, _)) = self.selection_range() {
+            lo
+        } else {
+            self.cursor
+        };
+        self.anchor = None;
+        self.cursor = self.word_left_target(base);
+    }
+
+    pub fn move_word_right(&mut self) {
+        let base = if let Some((_, hi)) = self.selection_range() {
+            hi
+        } else {
+            self.cursor
+        };
+        self.anchor = None;
+        self.cursor = self.word_right_target(base);
+    }
+
+    pub fn select_word_left(&mut self) {
+        if self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+        self.cursor = self.word_left_target(self.cursor);
+        if self.anchor == Some(self.cursor) {
+            self.anchor = None;
+        }
+    }
+
+    pub fn select_word_right(&mut self) {
+        if self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+        self.cursor = self.word_right_target(self.cursor);
+        if self.anchor == Some(self.cursor) {
+            self.anchor = None;
+        }
+    }
+
+    pub fn delete_word_backward(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        if self.cursor == 0 {
+            return;
+        }
+        let target = self.word_left_target(self.cursor);
+        if target < self.cursor {
+            let start = self.byte_index(target);
+            let end = self.byte_index(self.cursor);
+            self.value.replace_range(start..end, "");
+            self.cursor = target;
+        }
+    }
+
+    pub fn delete_to_line_start(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let (line_start, _) = self.current_line_bounds();
+        if self.cursor > line_start {
+            let start = self.byte_index(line_start);
+            let end = self.byte_index(self.cursor);
+            self.value.replace_range(start..end, "");
+            self.cursor = line_start;
+        }
+    }
+
     pub fn select_left(&mut self) {
         if self.anchor.is_none() {
             self.anchor = Some(self.cursor);
@@ -697,5 +791,23 @@ mod tests {
         assert!(rows.iter().all(|r| r.has_selection));
         assert!(rows[2].is_cursor_line);
         assert_eq!(rows[2].selected, "D5");
+    }
+
+    #[test]
+    fn macos_word_navigation_and_line_deletion() {
+        let mut input = TextInput::from_string("Xin chào EChat macOS".to_string());
+        input.move_word_left();
+        assert_eq!(input.cursor, 15); // before "macOS"
+        input.move_word_left();
+        assert_eq!(input.cursor, 9); // before "EChat"
+        input.select_word_right();
+        assert_eq!(input.selected_text().as_deref(), Some("EChat"));
+        input.move_word_right();
+        assert_eq!(input.cursor, 20); // end of "macOS"
+
+        input.delete_word_backward();
+        assert_eq!(input.as_str(), "Xin chào EChat ");
+        input.delete_to_line_start();
+        assert_eq!(input.as_str(), "");
     }
 }

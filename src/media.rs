@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::GenericImageView;
+use image::{DynamicImage, GenericImageView};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use std::fs;
@@ -231,38 +231,40 @@ pub fn prepare_image_from_bytes(
     })
 }
 
-/// Renders an optimized preview image into true-color UTF-8 half-block (`▀`) terminal lines.
-/// Each terminal cell displays 2 vertical pixels (fg = upper pixel, bg = lower pixel).
-pub fn render_preview_lines(
-    thumb_bytes: &[u8],
-    max_cols: u16,
-    max_rows: u16,
-) -> Result<Vec<Line<'static>>> {
-    if max_cols < 4 || max_rows < 2 {
-        return Ok(Vec::new());
-    }
-
-    let img = image::load_from_memory(thumb_bytes).context("Cannot decode preview thumbnail")?;
+fn crop_center_square(img: &DynamicImage) -> DynamicImage {
     let (w, h) = img.dimensions();
-    if w == 0 || h == 0 {
-        return Ok(Vec::new());
+    let side = w.min(h).max(1);
+    let x = (w.saturating_sub(side)) / 2;
+    let y = (h.saturating_sub(side)) / 2;
+    img.crop_imm(x, y, side, side)
+}
+
+fn crop_zoomed_viewport(
+    img: &DynamicImage,
+    zoom_pct: u16,
+    pan_x: f32,
+    pan_y: f32,
+) -> DynamicImage {
+    let zoom = (zoom_pct.clamp(100, 400) as f32) / 100.0;
+    if zoom <= 1.01 {
+        return img.clone();
     }
+    let (w, h) = img.dimensions();
+    let crop_w = ((w as f32) / zoom).round().clamp(1.0, w as f32) as u32;
+    let crop_h = ((h as f32) / zoom).round().clamp(1.0, h as f32) as u32;
+    let max_x = w.saturating_sub(crop_w);
+    let max_y = h.saturating_sub(crop_h);
+    let fx = (0.5 + pan_x.clamp(-0.5, 0.5)).clamp(0.0, 1.0);
+    let fy = (0.5 + pan_y.clamp(-0.5, 0.5)).clamp(0.0, 1.0);
+    let x = ((max_x as f32) * fx).round() as u32;
+    let y = ((max_y as f32) * fy).round() as u32;
+    img.crop_imm(x.min(max_x), y.min(max_y), crop_w, crop_h)
+}
 
-    let max_px_w = max_cols as u32;
-    let max_px_h = (max_rows as u32) * 2;
-
-    let scale_w = max_px_w as f64 / w as f64;
-    let scale_h = max_px_h as f64 / h as f64;
-    let scale = scale_w.min(scale_h).min(1.0);
-
-    let target_w = ((w as f64 * scale).round() as u32).clamp(2, max_px_w);
-    let mut target_h = ((h as f64 * scale).round() as u32).clamp(2, max_px_h);
-    if target_h % 2 != 0 && target_h > 2 {
-        target_h -= 1;
-    }
-
+fn image_to_halfblock_lines(img: &DynamicImage, target_w: u32, target_h: u32) -> Vec<Line<'static>> {
     let resized = img
         .resize_exact(target_w, target_h, FilterType::Lanczos3)
+        .unsharpen(0.7, 3)
         .to_rgb8();
     let mut lines = Vec::with_capacity((target_h / 2) as usize);
 
@@ -282,26 +284,104 @@ pub fn render_preview_lines(
         }
         lines.push(Line::from(spans));
     }
-
-    Ok(lines)
+    lines
 }
 
-/// Parses pasted paths (supports Windows "Copy as path" quoted paths, newline or space separated).
+/// Decodes an image and center-crops it to a clean 1:1 square `DynamicImage`
+/// for `ratatui-image` inline chat thumbnails.
+pub fn decode_square_image(thumb_bytes: &[u8]) -> Result<DynamicImage> {
+    let img = image::load_from_memory(thumb_bytes).context("Cannot decode square image")?;
+    Ok(crop_center_square(&img))
+}
+
+/// Decodes an image and applies the requested zoom & pan viewport crop for `ratatui-image` viewer.
+pub fn decode_zoomed_image(
+    bytes: &[u8],
+    zoom_pct: u16,
+    pan_x: f32,
+    pan_y: f32,
+) -> Result<DynamicImage> {
+    let img = image::load_from_memory(bytes).context("Cannot decode viewer image")?;
+    Ok(crop_zoomed_viewport(&img, zoom_pct, pan_x, pan_y))
+}
+
+/// Renders a 1:1 center-cropped square inline thumbnail into true-color half-block (`▀`) lines
+/// (used as a clean fallback for partially scrolled tiles at viewport edges).
+pub fn render_square_thumb_lines(
+    thumb_bytes: &[u8],
+    cols: u16,
+    rows: u16,
+) -> Result<Vec<Line<'static>>> {
+    let target_w = cols.max(4) as u32;
+    let target_h = (rows.max(2) as u32) * 2;
+    let img = image::load_from_memory(thumb_bytes).context("Cannot decode square thumbnail")?;
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return Ok(Vec::new());
+    }
+    let square = crop_center_square(&img);
+    Ok(image_to_halfblock_lines(&square, target_w, target_h))
+}
+
+/// Renders an optimized preview image into true-color UTF-8 half-block (`▀`) terminal lines.
+#[cfg(test)]
+pub fn render_preview_lines(
+    thumb_bytes: &[u8],
+    max_cols: u16,
+    max_rows: u16,
+) -> Result<Vec<Line<'static>>> {
+    if max_cols < 4 || max_rows < 2 {
+        return Ok(Vec::new());
+    }
+    let img = image::load_from_memory(thumb_bytes).context("Cannot decode preview thumbnail")?;
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return Ok(Vec::new());
+    }
+    let max_px_w = max_cols as u32;
+    let max_px_h = (max_rows as u32) * 2;
+    let scale = (max_px_w as f64 / w as f64).min(max_px_h as f64 / h as f64);
+    let target_w = ((w as f64 * scale).round() as u32).clamp(2, max_px_w);
+    let mut target_h = ((h as f64 * scale).round() as u32).clamp(2, max_px_h);
+    if target_h % 2 != 0 && target_h > 2 {
+        target_h -= 1;
+    }
+    Ok(image_to_halfblock_lines(&img, target_w, target_h))
+}
+
+/// Parses pasted paths (supports Windows "Copy as path" quoted paths, macOS Finder/Terminal
+/// single-quoted or backslash-escaped paths, and newline-separated lists).
 pub fn parse_pasted_paths(text: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut current = String::new();
-    let mut in_quotes = false;
+    let mut quote_char: Option<char> = None;
+    let mut chars = text.chars().peekable();
 
-    for ch in text.chars() {
+    while let Some(ch) = chars.next() {
         match ch {
-            '"' => {
-                in_quotes = !in_quotes;
-                if !in_quotes && !current.trim().is_empty() {
+            '"' | '\'' if quote_char.is_none() && current.trim().is_empty() => {
+                quote_char = Some(ch);
+            }
+            c if quote_char == Some(c) => {
+                quote_char = None;
+                if !current.trim().is_empty() {
                     out.push(PathBuf::from(current.trim()));
                     current.clear();
                 }
             }
-            '\n' | '\r' if !in_quotes => {
+            '\\' if quote_char.is_none() && current.starts_with('/') => {
+                if let Some(&next) = chars.peek() {
+                    if matches!(
+                        next,
+                        ' ' | '\'' | '"' | '(' | ')' | '[' | ']' | '&' | ';' | '\\'
+                    ) {
+                        current.push(chars.next().unwrap());
+                        continue;
+                    }
+                }
+                current.push(ch);
+            }
+            '\n' | '\r' if quote_char.is_none() => {
                 if !current.trim().is_empty() {
                     out.push(PathBuf::from(current.trim()));
                     current.clear();
@@ -391,7 +471,7 @@ pub fn open_preview_in_os(attachment_id: uuid::Uuid, thumb_bytes: &[u8]) -> Resu
     Ok(path)
 }
 
-/// Opens a saved image file using the system default photo viewer (Windows Photos).
+/// Opens a saved file using the system default application (Windows Photos / macOS Preview / xdg-open).
 pub fn open_file_in_os(path: &Path) {
     #[cfg(windows)]
     {
@@ -427,32 +507,50 @@ pub fn open_file_in_os(path: &Path) {
             );
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = path;
+        use std::process::{Command, Stdio};
+        let _ = Command::new("/usr/bin/open")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::process::{Command, Stdio};
+        let _ = Command::new("xdg-open")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
     }
 }
 
-/// Opens the native Windows multi-select file picker dialog (`GetOpenFileNameW`)
-/// allowing the user to pick up to 9 image files at once.
+/// Opens the native multi-select file picker dialog allowing the user to pick up to 9 image files.
 pub fn pick_image_files_dialog() -> Vec<PathBuf> {
     pick_files_dialog_with_filter(
         "Image Files (*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp)\0*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp\0All Files (*.*)\0*.*\0\0",
         "Chọn tối đa 9 ảnh để gửi vào EChat\0",
+        true,
     )
 }
 
-/// Opens the native Windows multi-select file picker dialog for Documents (Word, Excel, PPT, PDF, ZIP...).
+/// Opens the native multi-select file picker dialog for Documents (Word, Excel, PPT, PDF, ZIP...).
 pub fn pick_document_files_dialog() -> Vec<PathBuf> {
     pick_files_dialog_with_filter(
         "Documents (*.pdf;*.doc;*.docx;*.xls;*.xlsx;*.ppt;*.pptx;*.txt;*.csv;*.zip;*.rar;*.7z)\0*.pdf;*.doc;*.docx;*.xls;*.xlsx;*.ppt;*.pptx;*.txt;*.csv;*.zip;*.rar;*.7z\0All Files (*.*)\0*.*\0\0",
         "Chọn tối đa 5 file tài liệu để gửi vào EChat\0",
+        false,
     )
 }
 
-fn pick_files_dialog_with_filter(filter_str: &str, title_str: &str) -> Vec<PathBuf> {
+fn pick_files_dialog_with_filter(filter_str: &str, title_str: &str, images_only: bool) -> Vec<PathBuf> {
     #[cfg(windows)]
     {
+        let _ = images_only;
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;
         use std::ptr;
@@ -556,9 +654,62 @@ fn pick_files_dialog_with_filter(filter_str: &str, title_str: &str) -> Vec<PathB
             parts[1..].iter().map(|name| dir.join(name)).collect()
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = (filter_str, title_str);
+        use std::process::{Command, Stdio};
+
+        let _ = filter_str;
+        let prompt = title_str.trim_end_matches('\0');
+        let script = if images_only {
+            r#"
+on run argv
+    set promptText to item 1 of argv
+    set chosen to choose file with prompt promptText of type {"public.png", "public.jpeg", "org.webmproject.webp", "com.compuserve.gif", "com.microsoft.bmp", "png", "jpg", "jpeg", "webp", "gif", "bmp"} with multiple selections allowed
+    set outText to ""
+    repeat with f in chosen
+        set outText to outText & POSIX path of f & linefeed
+    end repeat
+    return outText
+end run
+"#
+        } else {
+            r#"
+on run argv
+    set promptText to item 1 of argv
+    set chosen to choose file with prompt promptText with multiple selections allowed
+    set outText to ""
+    repeat with f in chosen
+        set outText to outText & POSIX path of f & linefeed
+    end repeat
+    return outText
+end run
+"#
+        };
+
+        let Ok(output) = Command::new("/usr/bin/osascript")
+            .args(["-e", script, prompt])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return Vec::new();
+        };
+
+        if !output.status.success() {
+            return Vec::new();
+        }
+
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .collect()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (filter_str, title_str, images_only);
         Vec::new()
     }
 }
@@ -590,6 +741,17 @@ mod tests {
 
         let lines = render_preview_lines(&prepared.thumb_bytes, 40, 15).expect("preview");
         assert!(!lines.is_empty());
+
+        let sq_img = decode_square_image(&prepared.thumb_bytes).expect("square decode");
+        assert_eq!(sq_img.width(), sq_img.height());
+        let sq_lines = render_square_thumb_lines(&prepared.thumb_bytes, 20, 10).expect("square");
+        assert_eq!(sq_lines.len(), 10);
+
+        let base_thumb = decode_zoomed_image(&prepared.thumb_bytes, 100, 0.0, 0.0).expect("base");
+        let zoomed =
+            decode_zoomed_image(&prepared.thumb_bytes, 200, 0.25, -0.25).expect("zoomed decode");
+        assert_eq!(zoomed.width(), base_thumb.width() / 2);
+        assert_eq!(zoomed.height(), base_thumb.height() / 2);
     }
 
     #[test]
@@ -599,5 +761,14 @@ mod tests {
         assert_eq!(paths.len(), 2);
         assert_eq!(paths[0], PathBuf::from(r"C:\Users\Test\a 1.png"));
         assert_eq!(paths[1], PathBuf::from(r"D:\Photos\b.jpg"));
+    }
+
+    #[test]
+    fn parse_macos_quoted_and_escaped_paths() {
+        let pasted = "'/Users/test/My Photo.png'\n/Users/test/Doc\\ (1).pdf";
+        let paths = parse_pasted_paths(pasted);
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0], PathBuf::from("/Users/test/My Photo.png"));
+        assert_eq!(paths[1], PathBuf::from("/Users/test/Doc (1).pdf"));
     }
 }

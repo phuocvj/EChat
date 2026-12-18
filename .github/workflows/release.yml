@@ -1,15 +1,16 @@
-name: Release EChat Windows Binary
+name: Release EChat Binaries (Windows & macOS)
 
 on:
   push:
     tags:
       - "v*"
+      - "[0-9]*.[0-9]*.[0-9]*"
 
 permissions:
   contents: write
 
 jobs:
-  build-and-release:
+  build-windows:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -29,10 +30,64 @@ jobs:
           ECHAT_BUILD_ROOM_KDF_DOMAIN: ${{ secrets.ECHAT_BUILD_ROOM_KDF_DOMAIN }}
         run: cargo build --release
 
-      - name: Create GitHub Release and attach echat.exe
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: echat-windows
+          path: target/release/echat.exe
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build release echat-macos-arm64 & echat-macos-x86_64
+        env:
+          ECHAT_BUILD_SUPABASE_URL: ${{ secrets.ECHAT_BUILD_SUPABASE_URL }}
+          ECHAT_BUILD_SUPABASE_ANON_KEY: ${{ secrets.ECHAT_BUILD_SUPABASE_ANON_KEY }}
+          ECHAT_BUILD_GITHUB_REPO: ${{ secrets.ECHAT_BUILD_GITHUB_REPO }}
+          ECHAT_BUILD_ROOM_KDF_DOMAIN: ${{ secrets.ECHAT_BUILD_ROOM_KDF_DOMAIN }}
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          mkdir -p release-assets
+          cp target/aarch64-apple-darwin/release/echat release-assets/echat-macos-arm64
+          cp target/x86_64-apple-darwin/release/echat release-assets/echat-macos-x86_64
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: echat-macos
+          path: release-assets/*
+
+  release:
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-dist
+          merge-multiple: true
+
+      - name: Create GitHub Release and attach Windows + macOS binaries
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
-            target/release/echat.exe
+            release-dist/echat.exe
+            release-dist/echat-macos-arm64
+            release-dist/echat-macos-x86_64
             supabase/schema.sql

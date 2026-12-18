@@ -2,6 +2,9 @@ use crate::effects::Effect;
 use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
+use ratatui::text::Line;
+use ratatui_image::picker::{Picker, ProtocolType};
+use ratatui_image::protocol::{Protocol, StatefulProtocol};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -205,6 +208,8 @@ pub struct Hitboxes {
     pub viewer_preview_area: Rect,
     pub viewer_btn_prev: Rect,
     pub viewer_btn_next: Rect,
+    pub viewer_btn_zoom_in: Rect,
+    pub viewer_btn_zoom_out: Rect,
     pub viewer_btn_hd: Rect,
     pub viewer_btn_download: Rect,
     pub auth_tab_login: Rect,
@@ -459,9 +464,18 @@ pub struct App {
     pub image_transfer_status: Option<String>,
     pub viewer_items: Vec<ViewerImageItem>,
     pub viewer_index: usize,
+    pub viewer_zoom_pct: u16,
+    pub viewer_pan_x_pct: i16,
+    pub viewer_pan_y_pct: i16,
+    pub viewer_image_state: Option<((Uuid, u16, i16, i16), StatefulProtocol)>,
     pub thumb_cache: HashMap<Uuid, Vec<u8>>,
+    pub thumb_cache_rev: u64,
     pub thumb_in_flight: HashSet<Uuid>,
+    pub thumb_failed: HashSet<Uuid>,
+    pub inline_thumb_lines: HashMap<(Uuid, u16, u16), Vec<Line<'static>>>,
+    pub inline_image_protocols: HashMap<(Uuid, u16, u16), Protocol>,
     pub downloaded_paths: HashMap<Uuid, PathBuf>,
+    pub image_picker: Picker,
 
     // Document files upload & 100 MB storage quota manager
     pub pending_files: Vec<PreparedFile>,
@@ -510,6 +524,7 @@ pub struct App {
     pub last_incoming_req_count: usize,
     last_toast_at: Option<Instant>,
     room_keys: HashMap<i32, [u8; 32]>,
+    room_fallback_keys: HashMap<i32, [u8; 32]>,
 
     // In-app mouse drag text selection & copy
     pub chat_drag_anchor: Option<(u16, u16)>,
@@ -620,9 +635,18 @@ impl App {
             image_transfer_status: None,
             viewer_items: Vec::new(),
             viewer_index: 0,
+            viewer_zoom_pct: 100,
+            viewer_pan_x_pct: 0,
+            viewer_pan_y_pct: 0,
+            viewer_image_state: None,
             thumb_cache: HashMap::new(),
+            thumb_cache_rev: 0,
             thumb_in_flight: HashSet::new(),
+            thumb_failed: HashSet::new(),
+            inline_thumb_lines: HashMap::new(),
+            inline_image_protocols: HashMap::new(),
             downloaded_paths: HashMap::new(),
+            image_picker: Picker::from_fontsize((10, 20)),
             pending_files: Vec::new(),
             pending_file_selected: 0,
             file_caption_input: TextInput::default(),
@@ -663,6 +687,7 @@ impl App {
             last_incoming_req_count: 0,
             last_toast_at: None,
             room_keys: HashMap::new(),
+            room_fallback_keys: HashMap::new(),
             chat_drag_anchor: None,
             chat_selection: None,
             chat_screen_rows: Vec::new(),
@@ -789,6 +814,7 @@ impl App {
 
         if self.screen == Screen::Chat && self.overlay == Overlay::None {
             self.maybe_trigger_infinite_scroll();
+            self.prefetch_active_chat_thumbs();
         }
 
         if self.typing_active {
@@ -1433,8 +1459,7 @@ impl App {
                     Ok(resp) => {
                         let rid = resp.room_id;
                         if let Some(seed) = &resp.room_key_seed {
-                            self.room_keys
-                                .insert(rid, crypto::derive_room_key(rid, seed, None));
+                            self.cache_room_key(rid, seed, None);
                         }
                         if let Some(r) = self.overview.rooms.iter_mut().find(|r| r.id == rid) {
                             r.is_joined = true;
@@ -1762,14 +1787,7 @@ impl App {
                 match result {
                     Ok(resp) => {
                         if let Some(seed) = &resp.room_key_seed {
-                            self.room_keys.insert(
-                                resp.room_id,
-                                crypto::derive_room_key(
-                                    resp.room_id,
-                                    seed,
-                                    Some(&resp.invite_code),
-                                ),
-                            );
+                            self.cache_room_key(resp.room_id, seed, Some(&resp.invite_code));
                         }
                         self.overlay = Overlay::None;
                         self.sidebar_tab = SidebarTab::Private;
@@ -1792,14 +1810,7 @@ impl App {
                 match result {
                     Ok(resp) => {
                         if let Some(seed) = &resp.room_key_seed {
-                            self.room_keys.insert(
-                                resp.room_id,
-                                crypto::derive_room_key(
-                                    resp.room_id,
-                                    seed,
-                                    Some(&resp.invite_code),
-                                ),
-                            );
+                            self.cache_room_key(resp.room_id, seed, Some(&resp.invite_code));
                         }
                         self.overlay = Overlay::None;
                         self.sidebar_tab = SidebarTab::Private;
@@ -1907,10 +1918,15 @@ impl App {
                 self.thumb_in_flight.remove(&attachment_id);
                 match result {
                     Ok(bytes) => {
+                        self.thumb_failed.remove(&attachment_id);
                         self.thumb_cache.insert(attachment_id, bytes);
+                        self.thumb_cache_rev = self.thumb_cache_rev.wrapping_add(1);
                     }
                     Err(e) => {
-                        self.set_status(format!("Không tải được preview: {e}"), true);
+                        self.thumb_failed.insert(attachment_id);
+                        if self.overlay == Overlay::ImageViewer {
+                            self.set_status(format!("Không tải được preview: {e}"), true);
+                        }
                     }
                 }
             }
@@ -2255,6 +2271,7 @@ impl App {
             self.last_seen_room_ts.clear();
             self.last_incoming_req_count = 0;
             self.room_keys.clear();
+            self.room_fallback_keys.clear();
             self.dm_has_more.clear();
             self.room_has_more.clear();
             self.dm_loading_older.clear();
@@ -2305,6 +2322,7 @@ impl App {
         self.last_seen_room_ts.clear();
         self.last_incoming_req_count = 0;
         self.room_keys.clear();
+        self.room_fallback_keys.clear();
         self.chat_drag_anchor = None;
         self.chat_selection = None;
         self.chat_screen_rows.clear();
@@ -2329,8 +2347,34 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        // Cmd+C (on terminals reporting SUPER) copies active selection without quitting
+        if key.modifiers.contains(KeyModifiers::SUPER)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
+            if self.try_copy_active_input_selection() {
+                return;
+            }
+            if self.screen == Screen::Chat
+                && self.overlay == Overlay::None
+                && self.chat_selection.is_some()
+            {
+                self.copy_chat_selection(true);
+            }
+            return;
+        }
+
+        // Cmd+Q quits EChat on macOS terminals that forward SUPER
+        if key.modifiers.contains(KeyModifiers::SUPER)
+            && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q'))
+        {
+            self.should_quit = true;
+            return;
+        }
+
         // Ctrl+C copies highlighted text in any active input or chat transcript; otherwise quits EChat
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
             if self.try_copy_active_input_selection() {
                 return;
             }
@@ -2350,8 +2394,10 @@ impl App {
             return;
         }
 
-        // F1 toggles the compact Feature / Keybindings menu anywhere inside Chat
-        if self.screen == Screen::Chat && key.code == KeyCode::F(1) {
+        // F1 or Ctrl+/ toggles the compact Feature / Keybindings menu anywhere inside Chat
+        let is_ctrl_slash = key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('/') | KeyCode::Char('_'));
+        if self.screen == Screen::Chat && (key.code == KeyCode::F(1) || is_ctrl_slash) {
             self.overlay = if self.overlay == Overlay::Help {
                 Overlay::None
             } else {
@@ -2442,13 +2488,34 @@ impl App {
                 self.setup_field = SetupField::Url;
                 self.screen = Screen::Setup;
             }
+            KeyCode::Char('s') | KeyCode::Char('S')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.setup_url = TextInput::from_string(self.config.supabase_url.clone());
+                self.setup_key = TextInput::from_string(self.config.supabase_anon_key.clone());
+                self.setup_field = SetupField::Url;
+                self.screen = Screen::Setup;
+            }
+            KeyCode::Char(',') if key.modifiers.contains(KeyModifiers::SUPER) => {
+                self.setup_url = TextInput::from_string(self.config.supabase_url.clone());
+                self.setup_key = TextInput::from_string(self.config.supabase_anon_key.clone());
+                self.setup_field = SetupField::Url;
+                self.screen = Screen::Setup;
+            }
             KeyCode::F(2) => {
                 self.toggle_auth_mode();
             }
             KeyCode::F(3) => {
                 self.open_update_modal();
             }
-            KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('u') | KeyCode::Char('U')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.open_update_modal();
+            }
+            KeyCode::Char('t') | KeyCode::Char('T')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
                 self.toggle_auth_mode();
             }
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Down | KeyCode::Up => {
@@ -2537,7 +2604,10 @@ impl App {
     }
 
     fn handle_chat_key(&mut self, key: KeyEvent) {
-        if self.overlay == Overlay::None && key.code == KeyCode::F(4) && self.can_send_in_active_chat() {
+        let is_effects_shortcut = key.code == KeyCode::F(4)
+            || (key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')));
+        if self.overlay == Overlay::None && is_effects_shortcut && self.can_send_in_active_chat() {
             self.open_effects();
             return;
         }
@@ -2655,15 +2725,21 @@ impl App {
             KeyCode::Char('n') => self.open_create_private_room_overlay(),
             KeyCode::Char('J') => self.open_join_private_room_overlay(),
             KeyCode::Char('p') => self.open_send_images_overlay(),
-            KeyCode::Char('v')
-                if key.modifiers.contains(KeyModifiers::CONTROL)
-                    || key.modifiers.contains(KeyModifiers::ALT) =>
-            {
+            _ if is_paste_shortcut(key) => {
                 self.paste_from_system_clipboard();
             }
             KeyCode::Char('v') => self.open_image_viewer_overlay(),
             KeyCode::Char('F') => self.open_send_files_overlay(),
             KeyCode::Char('M') => self.open_my_files_overlay(),
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.chat_selection = None;
+                self.chat_scroll_from_bottom = self.chat_scroll_from_bottom.saturating_add(12);
+                self.maybe_trigger_infinite_scroll();
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.chat_selection = None;
+                self.chat_scroll_from_bottom = self.chat_scroll_from_bottom.saturating_sub(12);
+            }
             KeyCode::Char('u') => self.toggle_chat_ui_style(),
             KeyCode::Char('S') | KeyCode::Char(',') => self.open_settings_overlay(),
             KeyCode::Char('a') => {
@@ -2755,12 +2831,12 @@ impl App {
                     }
                 }
             },
-            KeyCode::PageUp => {
+            KeyCode::PageUp | KeyCode::Char('[') => {
                 self.chat_selection = None;
                 self.chat_scroll_from_bottom = self.chat_scroll_from_bottom.saturating_add(12);
                 self.maybe_trigger_infinite_scroll();
             }
-            KeyCode::PageDown => {
+            KeyCode::PageDown | KeyCode::Char(']') => {
                 self.chat_selection = None;
                 self.chat_scroll_from_bottom = self.chat_scroll_from_bottom.saturating_sub(12);
             }
@@ -2769,7 +2845,7 @@ impl App {
                 self.chat_scroll_from_bottom = self.chat_max_scroll.saturating_add(1);
                 self.maybe_trigger_infinite_scroll();
             }
-            KeyCode::End => {
+            KeyCode::End | KeyCode::Char('e') => {
                 self.chat_selection = None;
                 self.chat_scroll_from_bottom = 0;
             }
@@ -2824,19 +2900,40 @@ impl App {
 
     fn handle_composer_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('p') | KeyCode::Char('P')
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) =>
+            {
                 self.chat_focus = ChatFocus::Sidebar;
                 self.open_send_images_overlay();
             }
-            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('f') | KeyCode::Char('F')
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) =>
+            {
                 self.chat_focus = ChatFocus::Sidebar;
                 self.open_send_files_overlay();
             }
-            KeyCode::Char('v')
-                if key.modifiers.contains(KeyModifiers::CONTROL)
-                    || key.modifiers.contains(KeyModifiers::ALT) =>
-            {
+            _ if is_paste_shortcut(key) => {
                 self.paste_from_system_clipboard();
+            }
+            KeyCode::Char('r') | KeyCode::Char('R')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                if self.replying_to.is_some() {
+                    self.cycle_reply_target(-1);
+                } else {
+                    self.start_reply_latest();
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('N')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                if self.replying_to.is_some() {
+                    self.cycle_reply_target(1);
+                }
             }
             KeyCode::Up if key.modifiers.contains(KeyModifiers::ALT) => {
                 self.cycle_reply_target(-1);
@@ -2856,6 +2953,20 @@ impl App {
             KeyCode::Down => {
                 self.composer.move_down();
             }
+            KeyCode::Left if key.modifiers.contains(KeyModifiers::SUPER) => {
+                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    self.composer.select_line_home();
+                } else {
+                    self.composer.move_line_home();
+                }
+            }
+            KeyCode::Right if key.modifiers.contains(KeyModifiers::SUPER) => {
+                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    self.composer.select_line_end();
+                } else {
+                    self.composer.move_line_end();
+                }
+            }
             KeyCode::Home if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if key.modifiers.contains(KeyModifiers::SHIFT) {
                     self.composer.select_line_home();
@@ -2869,6 +2980,13 @@ impl App {
                 } else {
                     self.composer.move_line_end();
                 }
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.chat_scroll_from_bottom = self.chat_scroll_from_bottom.saturating_add(6);
+                self.maybe_trigger_infinite_scroll();
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.chat_scroll_from_bottom = self.chat_scroll_from_bottom.saturating_sub(6);
             }
             KeyCode::Esc => {
                 if self.composer.has_selection() {
@@ -3534,13 +3652,14 @@ impl App {
                 self.overlay = Overlay::None;
                 self.image_transfer_status = None;
             }
-            KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('o') | KeyCode::Char('O')
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) =>
+            {
                 self.launch_native_image_picker();
             }
-            KeyCode::Char('v')
-                if key.modifiers.contains(KeyModifiers::CONTROL)
-                    || key.modifiers.contains(KeyModifiers::ALT) =>
-            {
+            _ if is_paste_shortcut(key) => {
                 self.paste_from_system_clipboard();
             }
             KeyCode::Down => {
@@ -3559,20 +3678,30 @@ impl App {
                 }
             }
             KeyCode::Delete => {
-                if !self.pending_images.is_empty() {
-                    self.pending_images.remove(self.pending_image_selected);
-                    if self.pending_images.is_empty() {
-                        self.pending_image_selected = 0;
-                    } else {
-                        self.pending_image_selected =
-                            self.pending_image_selected.min(self.pending_images.len() - 1);
-                    }
-                }
+                self.remove_selected_pending_image();
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.remove_selected_pending_image();
+            }
+            KeyCode::Backspace if self.image_caption_input.is_empty() => {
+                self.remove_selected_pending_image();
             }
             KeyCode::Enter => {
                 self.submit_send_images();
             }
             _ => apply_text_key(&mut self.image_caption_input, key),
+        }
+    }
+
+    fn remove_selected_pending_image(&mut self) {
+        if !self.pending_images.is_empty() {
+            self.pending_images.remove(self.pending_image_selected);
+            if self.pending_images.is_empty() {
+                self.pending_image_selected = 0;
+            } else {
+                self.pending_image_selected =
+                    self.pending_image_selected.min(self.pending_images.len() - 1);
+            }
         }
     }
 
@@ -3784,8 +3913,94 @@ impl App {
 
         self.viewer_items = items;
         self.viewer_index = start_idx;
+        self.viewer_zoom_pct = 100;
+        self.viewer_pan_x_pct = 0;
+        self.viewer_pan_y_pct = 0;
+        self.viewer_image_state = None;
         self.image_transfer_status = None;
         self.overlay = Overlay::ImageViewer;
+        self.ensure_current_viewer_thumb();
+    }
+
+    pub fn image_protocol_label(&self) -> &'static str {
+        match self.image_picker.protocol_type() {
+            ProtocolType::Kitty => "Kitty HD",
+            ProtocolType::Iterm2 => "iTerm2 HD",
+            ProtocolType::Sixel => "Sixel HD",
+            ProtocolType::Halfblocks => "Halfblocks",
+        }
+    }
+
+    pub fn cycle_image_protocol(&mut self) {
+        let next = self.image_picker.protocol_type().next();
+        self.image_picker.set_protocol_type(next);
+        self.inline_image_protocols.clear();
+        self.viewer_image_state = None;
+        self.image_transfer_status = Some(format!(
+            "Đã chuyển chế độ hiển thị ảnh: {}",
+            self.image_protocol_label()
+        ));
+    }
+
+    pub fn viewer_reset_zoom(&mut self) {
+        self.viewer_zoom_pct = 100;
+        self.viewer_pan_x_pct = 0;
+        self.viewer_pan_y_pct = 0;
+    }
+
+    pub fn viewer_zoom_in(&mut self) {
+        self.viewer_zoom_pct = match self.viewer_zoom_pct {
+            0..=125 => 150,
+            126..=175 => 200,
+            176..=250 => 300,
+            _ => 400,
+        };
+    }
+
+    pub fn viewer_zoom_out(&mut self) {
+        self.viewer_zoom_pct = match self.viewer_zoom_pct {
+            351.. => 300,
+            251..=350 => 200,
+            176..=250 => 150,
+            _ => {
+                self.viewer_pan_x_pct = 0;
+                self.viewer_pan_y_pct = 0;
+                100
+            }
+        };
+    }
+
+    pub fn viewer_toggle_zoom(&mut self) {
+        if self.viewer_zoom_pct > 100 {
+            self.viewer_reset_zoom();
+        } else {
+            self.viewer_zoom_pct = 200;
+            self.viewer_pan_x_pct = 0;
+            self.viewer_pan_y_pct = 0;
+        }
+    }
+
+    fn viewer_pan(&mut self, dx: i16, dy: i16) {
+        self.viewer_pan_x_pct = (self.viewer_pan_x_pct + dx).clamp(-50, 50);
+        self.viewer_pan_y_pct = (self.viewer_pan_y_pct + dy).clamp(-50, 50);
+    }
+
+    fn viewer_step(&mut self, delta: isize) {
+        if self.viewer_items.is_empty() {
+            return;
+        }
+        let len = self.viewer_items.len();
+        self.viewer_index = if delta < 0 {
+            if self.viewer_index == 0 {
+                len - 1
+            } else {
+                self.viewer_index - 1
+            }
+        } else {
+            (self.viewer_index + 1) % len
+        };
+        self.viewer_reset_zoom();
+        self.image_transfer_status = None;
         self.ensure_current_viewer_thumb();
     }
 
@@ -3796,8 +4011,14 @@ impl App {
         if let Some(thumb) = self.thumb_cache.get(&item.meta.id) {
             match media::open_preview_in_os(item.meta.id, thumb) {
                 Ok(_) => {
-                    self.image_transfer_status =
-                        Some("✓ Đã mở bản xem HD sắc nét trong Windows Photos".into());
+                    self.image_transfer_status = Some(
+                        if cfg!(target_os = "macos") {
+                            "✓ Đã mở bản xem HD sắc nét trong Preview"
+                        } else {
+                            "✓ Đã mở bản xem HD sắc nét trong Windows Photos"
+                        }
+                        .into(),
+                    );
                 }
                 Err(e) => self.set_status(format!("Không mở được ảnh HD: {e}"), true),
             }
@@ -3807,12 +4028,11 @@ impl App {
         }
     }
 
-    fn ensure_current_viewer_thumb(&mut self) {
-        let Some(item) = self.viewer_items.get(self.viewer_index).cloned() else {
-            return;
-        };
-        let att_id = item.meta.id;
+    fn ensure_thumb_loaded(&mut self, att_id: Uuid, force_retry: bool) {
         if self.thumb_cache.contains_key(&att_id) || self.thumb_in_flight.contains(&att_id) {
+            return;
+        }
+        if !force_retry && self.thumb_failed.contains(&att_id) {
             return;
         }
         let (Some(client), Some(session)) = (self.client.clone(), self.session.clone()) else {
@@ -3832,35 +4052,125 @@ impl App {
         });
     }
 
+    fn prefetch_active_chat_thumbs(&mut self) {
+        const MAX_CONCURRENT_THUMBS: usize = 6;
+        if self.thumb_in_flight.len() >= MAX_CONCURRENT_THUMBS {
+            return;
+        }
+        let mut to_fetch: Vec<Uuid> = Vec::new();
+        match self.sidebar_tab {
+            SidebarTab::Friends => {
+                for m in self.active_messages().iter().rev().take(30) {
+                    if m.is_recalled {
+                        continue;
+                    }
+                    for a in &m.attachments {
+                        if a.is_image()
+                            && !self.thumb_cache.contains_key(&a.id)
+                            && !self.thumb_in_flight.contains(&a.id)
+                            && !self.thumb_failed.contains(&a.id)
+                        {
+                            to_fetch.push(a.id);
+                        }
+                    }
+                }
+            }
+            SidebarTab::Rooms | SidebarTab::Private => {
+                for m in self.active_room_messages().iter().rev().take(30) {
+                    if m.is_recalled {
+                        continue;
+                    }
+                    for a in &m.attachments {
+                        if a.is_image()
+                            && !self.thumb_cache.contains_key(&a.id)
+                            && !self.thumb_in_flight.contains(&a.id)
+                            && !self.thumb_failed.contains(&a.id)
+                        {
+                            to_fetch.push(a.id);
+                        }
+                    }
+                }
+            }
+        }
+        let budget = MAX_CONCURRENT_THUMBS.saturating_sub(self.thumb_in_flight.len());
+        for att_id in to_fetch.into_iter().take(budget) {
+            self.ensure_thumb_loaded(att_id, false);
+        }
+    }
+
+    fn ensure_current_viewer_thumb(&mut self) {
+        let Some(item) = self.viewer_items.get(self.viewer_index).cloned() else {
+            return;
+        };
+        self.ensure_thumb_loaded(item.meta.id, true);
+    }
+
     fn handle_image_viewer_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.overlay = Overlay::None;
                 self.image_transfer_status = None;
+                self.viewer_reset_zoom();
             }
-            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('j') | KeyCode::Down => {
-                if !self.viewer_items.is_empty() {
-                    self.viewer_index = (self.viewer_index + 1) % self.viewer_items.len();
-                    self.ensure_current_viewer_thumb();
-                }
+            KeyCode::Char('+') | KeyCode::Char('=') => {
+                self.viewer_zoom_in();
             }
-            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('k') | KeyCode::Up => {
-                if !self.viewer_items.is_empty() {
-                    self.viewer_index = if self.viewer_index == 0 {
-                        self.viewer_items.len() - 1
-                    } else {
-                        self.viewer_index - 1
-                    };
-                    self.ensure_current_viewer_thumb();
-                }
+            KeyCode::Char('-') | KeyCode::Char('_') => {
+                self.viewer_zoom_out();
+            }
+            KeyCode::Char('0') | KeyCode::Char('r') => {
+                self.viewer_reset_zoom();
+            }
+            KeyCode::Char('p') => {
+                self.cycle_image_protocol();
             }
             KeyCode::Char(' ') => {
-                self.open_current_hd_preview();
+                self.viewer_toggle_zoom();
             }
+            KeyCode::Char(']') | KeyCode::Char('>') => {
+                self.viewer_step(1);
+            }
+            KeyCode::Char('[') | KeyCode::Char('<') => {
+                self.viewer_step(-1);
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                if self.viewer_zoom_pct > 100 {
+                    self.viewer_pan(12, 0);
+                } else {
+                    self.viewer_step(1);
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                if self.viewer_zoom_pct > 100 {
+                    self.viewer_pan(-12, 0);
+                } else {
+                    self.viewer_step(-1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.viewer_zoom_pct > 100 {
+                    self.viewer_pan(0, 12);
+                } else {
+                    self.viewer_step(1);
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if self.viewer_zoom_pct > 100 {
+                    self.viewer_pan(0, -12);
+                } else {
+                    self.viewer_step(-1);
+                }
+            }
+            KeyCode::Char('w') if self.viewer_zoom_pct > 100 => self.viewer_pan(0, -12),
+            KeyCode::Char('s') if self.viewer_zoom_pct > 100 => self.viewer_pan(0, 12),
+            KeyCode::Char('a') if self.viewer_zoom_pct > 100 => self.viewer_pan(-12, 0),
             KeyCode::Char('d') | KeyCode::Enter => {
                 self.download_viewer_image(false);
             }
             KeyCode::Char('o') => {
+                self.open_current_hd_preview();
+            }
+            KeyCode::Char('O') => {
                 if let Some(item) = self.viewer_items.get(self.viewer_index) {
                     if let Some(existing) = self.downloaded_paths.get(&item.meta.id) {
                         if existing.exists() {
@@ -4064,13 +4374,14 @@ impl App {
                 self.overlay = Overlay::None;
                 self.file_transfer_status = None;
             }
-            KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('o') | KeyCode::Char('O')
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) =>
+            {
                 self.launch_native_file_picker();
             }
-            KeyCode::Char('v')
-                if key.modifiers.contains(KeyModifiers::CONTROL)
-                    || key.modifiers.contains(KeyModifiers::ALT) =>
-            {
+            _ if is_paste_shortcut(key) => {
                 self.paste_from_system_clipboard();
             }
             KeyCode::Down => {
@@ -4089,20 +4400,30 @@ impl App {
                 }
             }
             KeyCode::Delete => {
-                if !self.pending_files.is_empty() {
-                    self.pending_files.remove(self.pending_file_selected);
-                    if self.pending_files.is_empty() {
-                        self.pending_file_selected = 0;
-                    } else {
-                        self.pending_file_selected =
-                            self.pending_file_selected.min(self.pending_files.len() - 1);
-                    }
-                }
+                self.remove_selected_pending_file();
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.remove_selected_pending_file();
+            }
+            KeyCode::Backspace if self.file_caption_input.is_empty() => {
+                self.remove_selected_pending_file();
             }
             KeyCode::Enter => {
                 self.submit_send_files();
             }
             _ => apply_text_key(&mut self.file_caption_input, key),
+        }
+    }
+
+    fn remove_selected_pending_file(&mut self) {
+        if !self.pending_files.is_empty() {
+            self.pending_files.remove(self.pending_file_selected);
+            if self.pending_files.is_empty() {
+                self.pending_file_selected = 0;
+            } else {
+                self.pending_file_selected =
+                    self.pending_file_selected.min(self.pending_files.len() - 1);
+            }
         }
     }
 
@@ -4298,7 +4619,7 @@ impl App {
                     self.download_chat_file(f.id, true);
                 }
             }
-            KeyCode::Char('x') | KeyCode::Delete => {
+            KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace => {
                 self.delete_selected_my_file();
             }
             _ => {}
@@ -4409,7 +4730,11 @@ impl App {
             }
             ClipboardContent::Empty => {
                 self.set_status(
-                    "Clipboard đang trống (hãy copy ảnh/file hoặc chụp Win+Shift+S trước)",
+                    if cfg!(target_os = "macos") {
+                        "Clipboard đang trống (hãy copy ảnh/file hoặc chụp Cmd+Ctrl+Shift+4 trước)"
+                    } else {
+                        "Clipboard đang trống (hãy copy ảnh/file hoặc chụp Win+Shift+S trước)"
+                    },
                     true,
                 );
             }
@@ -4604,9 +4929,46 @@ impl App {
         crypto::derive_dm_key(&my_priv, session.user_id, friend_id, peer_pub).ok()
     }
 
+    fn cache_room_key(&mut self, room_id: i32, seed: &str, invite_code: Option<&str>) {
+        let domain = self.config.effective_room_kdf_domain().to_string();
+        let primary = crypto::derive_room_key_with_domain(&domain, room_id, seed, invite_code);
+        self.room_keys.insert(room_id, primary);
+        if domain != crypto::DEFAULT_ROOM_KDF_DOMAIN {
+            let fallback = crypto::derive_room_key_with_domain(
+                crypto::DEFAULT_ROOM_KDF_DOMAIN,
+                room_id,
+                seed,
+                invite_code,
+            );
+            self.room_fallback_keys.insert(room_id, fallback);
+        } else {
+            self.room_fallback_keys.remove(&room_id);
+        }
+    }
+
     fn room_key_for(&self, room_id: i32) -> Option<[u8; 32]> {
         if let Some(k) = self.room_keys.get(&room_id) {
             return Some(*k);
+        }
+        let domain = self.config.effective_room_kdf_domain();
+        self.overview
+            .rooms
+            .iter()
+            .chain(self.overview.private_rooms.iter())
+            .find(|r| r.id == room_id)
+            .and_then(|r| {
+                r.room_key_seed.as_deref().map(|seed| {
+                    crypto::derive_room_key_with_domain(domain, r.id, seed, r.invite_code.as_deref())
+                })
+            })
+    }
+
+    fn room_fallback_key_for(&self, room_id: i32) -> Option<[u8; 32]> {
+        if let Some(k) = self.room_fallback_keys.get(&room_id) {
+            return Some(*k);
+        }
+        if self.config.effective_room_kdf_domain() == crypto::DEFAULT_ROOM_KDF_DOMAIN {
+            return None;
         }
         self.overview
             .rooms
@@ -4614,9 +4976,14 @@ impl App {
             .chain(self.overview.private_rooms.iter())
             .find(|r| r.id == room_id)
             .and_then(|r| {
-                r.room_key_seed
-                    .as_deref()
-                    .map(|seed| crypto::derive_room_key(r.id, seed, r.invite_code.as_deref()))
+                r.room_key_seed.as_deref().map(|seed| {
+                    crypto::derive_room_key_with_domain(
+                        crypto::DEFAULT_ROOM_KDF_DOMAIN,
+                        r.id,
+                        seed,
+                        r.invite_code.as_deref(),
+                    )
+                })
             })
     }
 
@@ -4645,13 +5012,18 @@ impl App {
     }
 
     fn decrypt_overview(&mut self, overview: &mut Overview) {
-        for r in overview.rooms.iter().chain(overview.private_rooms.iter()) {
-            if let Some(seed) = &r.room_key_seed {
-                self.room_keys.insert(
-                    r.id,
-                    crypto::derive_room_key(r.id, seed, r.invite_code.as_deref()),
-                );
-            }
+        let seeds: Vec<(i32, String, Option<String>)> = overview
+            .rooms
+            .iter()
+            .chain(overview.private_rooms.iter())
+            .filter_map(|r| {
+                r.room_key_seed
+                    .as_ref()
+                    .map(|seed| (r.id, seed.clone(), r.invite_code.clone()))
+            })
+            .collect();
+        for (rid, seed, invite_code) in seeds {
+            self.cache_room_key(rid, &seed, invite_code.as_deref());
         }
 
         if let Some(session) = &self.session {
@@ -4684,7 +5056,8 @@ impl App {
             if let Some(last) = r.last_message.as_mut() {
                 if crypto::is_encrypted_payload(last) {
                     if let Some(key) = self.room_keys.get(&r.id) {
-                        *last = crypto::decrypt_text(key, last);
+                        let fb = self.room_fallback_keys.get(&r.id);
+                        *last = crypto::decrypt_room_text(key, fb, last);
                         Effect::unpack(last);
                     } else {
                         *last = "🔒 Tin nhắn được mã hóa".to_string();
@@ -4793,9 +5166,10 @@ impl App {
 
     fn decrypt_room_message(&self, room_id: i32, msg: &mut RoomMessage) {
         let key = self.room_key_for(room_id);
+        let fallback = self.room_fallback_key_for(room_id);
         if crypto::is_encrypted_payload(&msg.content) {
             if let Some(k) = &key {
-                msg.content = crypto::decrypt_text(k, &msg.content);
+                msg.content = crypto::decrypt_room_text(k, fallback.as_ref(), &msg.content);
                 msg.effect = Effect::unpack(&mut msg.content);
             } else {
                 msg.content = "🔒 [Đang đồng bộ khóa giải mã phòng...]".to_string();
@@ -4804,7 +5178,7 @@ impl App {
         if let Some(ref mut rc) = msg.reply_to_content {
             if crypto::is_encrypted_payload(rc) {
                 if let Some(k) = &key {
-                    *rc = crypto::decrypt_text(k, rc);
+                    *rc = crypto::decrypt_room_text(k, fallback.as_ref(), rc);
                     Effect::unpack(rc);
                 } else {
                     *rc = "🔒 [Tin nhắn mã hóa]".to_string();
@@ -5004,12 +5378,21 @@ impl App {
 
     pub fn send_test_notification(&mut self) {
         let now = chrono::Local::now().format("%H:%M:%S");
-        self.notifier.send(
-            "EChat • Thông báo thử nghiệm",
-            format!("Thông báo Tauri Toast hoạt động tốt! Bấm vào để mở EChat ({now})"),
-            self.settings.notify_sound,
-        );
-        self.set_status("✓ Đã gửi thông báo Tauri Toast ra góc màn hình Windows!", false);
+        if cfg!(target_os = "macos") {
+            self.notifier.send(
+                "EChat • Thông báo thử nghiệm",
+                format!("Thông báo macOS hoạt động tốt! ({now})"),
+                self.settings.notify_sound,
+            );
+            self.set_status("✓ Đã gửi thông báo thử ra góc màn hình macOS!", false);
+        } else {
+            self.notifier.send(
+                "EChat • Thông báo thử nghiệm",
+                format!("Thông báo Tauri Toast hoạt động tốt! Bấm vào để mở EChat ({now})"),
+                self.settings.notify_sound,
+            );
+            self.set_status("✓ Đã gửi thông báo Tauri Toast ra góc màn hình Windows!", false);
+        }
     }
 
     pub fn open_delete_message_overlay(&mut self, target: MessageActionTarget) {
@@ -5787,28 +6170,31 @@ impl App {
                 return;
             }
             Overlay::ImageViewer => {
-                if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                    if rect_contains(self.hitboxes.viewer_btn_prev, pos) {
-                        if !self.viewer_items.is_empty() {
-                            self.viewer_index = if self.viewer_index == 0 {
-                                self.viewer_items.len() - 1
-                            } else {
-                                self.viewer_index - 1
-                            };
-                            self.ensure_current_viewer_thumb();
-                        }
-                    } else if rect_contains(self.hitboxes.viewer_btn_next, pos) {
-                        if !self.viewer_items.is_empty() {
-                            self.viewer_index = (self.viewer_index + 1) % self.viewer_items.len();
-                            self.ensure_current_viewer_thumb();
-                        }
-                    } else if rect_contains(self.hitboxes.viewer_btn_hd, pos)
-                        || rect_contains(self.hitboxes.viewer_preview_area, pos)
-                    {
-                        self.open_current_hd_preview();
-                    } else if rect_contains(self.hitboxes.viewer_btn_download, pos) {
-                        self.download_viewer_image(false);
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        self.viewer_zoom_in();
                     }
+                    MouseEventKind::ScrollDown => {
+                        self.viewer_zoom_out();
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if rect_contains(self.hitboxes.viewer_btn_prev, pos) {
+                            self.viewer_step(-1);
+                        } else if rect_contains(self.hitboxes.viewer_btn_next, pos) {
+                            self.viewer_step(1);
+                        } else if rect_contains(self.hitboxes.viewer_btn_zoom_in, pos) {
+                            self.viewer_zoom_in();
+                        } else if rect_contains(self.hitboxes.viewer_btn_zoom_out, pos) {
+                            self.viewer_zoom_out();
+                        } else if rect_contains(self.hitboxes.viewer_btn_hd, pos) {
+                            self.open_current_hd_preview();
+                        } else if rect_contains(self.hitboxes.viewer_btn_download, pos) {
+                            self.download_viewer_image(false);
+                        } else if rect_contains(self.hitboxes.viewer_preview_area, pos) {
+                            self.viewer_toggle_zoom();
+                        }
+                    }
+                    _ => {}
                 }
                 return;
             }
@@ -6224,28 +6610,76 @@ fn rect_contains(rect: Rect, (x, y): (u16, u16)) -> bool {
         && y < rect.y + rect.height
 }
 
+fn is_paste_shortcut(key: KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Char('v') | KeyCode::Char('V') => key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER),
+        #[cfg(target_os = "macos")]
+        KeyCode::Char('√') => !key.modifiers.contains(KeyModifiers::CONTROL),
+        _ => false,
+    }
+}
+
 fn apply_text_key(input: &mut TextInput, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let cmd = key.modifiers.contains(KeyModifiers::SUPER);
+
+    if is_paste_shortcut(key) {
+        if let ClipboardContent::Text(text) = clipboard::read_clipboard() {
+            input.insert_str(&text);
+        }
+        return;
+    }
 
     match key.code {
-        KeyCode::Char('a') | KeyCode::Char('A') if ctrl && !alt => {
+        KeyCode::Char('a') | KeyCode::Char('A') if (ctrl || cmd) && !alt => {
             input.select_all();
         }
-        KeyCode::Char('x') | KeyCode::Char('X') if ctrl && !alt => {
+        KeyCode::Char('x') | KeyCode::Char('X') if (ctrl || cmd) && !alt => {
             if let Some(sel) = input.selected_text() {
                 let _ = clipboard::copy_text(&sel);
                 input.delete_selection();
             }
         }
+        // macOS Terminal.app sends Alt+b / Alt+f for Option+Left / Option+Right
+        KeyCode::Char('b') | KeyCode::Char('B') if alt && !ctrl && !cmd => {
+            if shift {
+                input.select_word_left();
+            } else {
+                input.move_word_left();
+            }
+        }
+        KeyCode::Char('f') | KeyCode::Char('F') if alt && !ctrl && !cmd => {
+            if shift {
+                input.select_word_right();
+            } else {
+                input.move_word_right();
+            }
+        }
+        // Delete previous word (Ctrl+W or Option+Backspace)
+        KeyCode::Char('w') | KeyCode::Char('W') if ctrl && !alt && !cmd => {
+            input.delete_word_backward();
+        }
+        KeyCode::Backspace if alt => input.delete_word_backward(),
+        KeyCode::Backspace if cmd => input.delete_to_line_start(),
         KeyCode::Char(c) => {
-            if !ctrl && !alt {
+            if !ctrl && !alt && !cmd {
                 input.insert_char(c);
             }
         }
         KeyCode::Backspace => input.backspace(),
         KeyCode::Delete => input.delete(),
+        KeyCode::Left if cmd && shift => input.select_home(),
+        KeyCode::Right if cmd && shift => input.select_end(),
+        KeyCode::Left if cmd => input.move_home(),
+        KeyCode::Right if cmd => input.move_end(),
+        KeyCode::Left if (alt || ctrl) && shift => input.select_word_left(),
+        KeyCode::Right if (alt || ctrl) && shift => input.select_word_right(),
+        KeyCode::Left if alt || ctrl => input.move_word_left(),
+        KeyCode::Right if alt || ctrl => input.move_word_right(),
         KeyCode::Left if shift => input.select_left(),
         KeyCode::Right if shift => input.select_right(),
         KeyCode::Home if shift => input.select_home(),

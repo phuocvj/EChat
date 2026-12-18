@@ -34,7 +34,19 @@ impl Notifier {
                 handle,
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            let (tx, rx) = mpsc::channel::<NotifyCmd>();
+            let handle = thread::Builder::new()
+                .name("echat-notify".to_string())
+                .spawn(move || macos::worker_loop(rx))
+                .ok();
+            Self {
+                tx: Some(tx),
+                handle,
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             Self {
                 tx: None,
@@ -90,6 +102,47 @@ pub fn is_window_in_background(terminal_focused: bool) -> bool {
         }
     }
     false
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::NotifyCmd;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc::Receiver;
+
+    const SCRIPT: &str = r#"
+on run argv
+    set nTitle to item 1 of argv
+    set nBody to item 2 of argv
+    set nSound to item 3 of argv
+    if nSound is "1" then
+        display notification nBody with title nTitle sound name "Glass"
+    else
+        display notification nBody with title nTitle
+    end if
+end run
+"#;
+
+    pub fn worker_loop(rx: Receiver<NotifyCmd>) {
+        while let Ok(cmd) = rx.recv() {
+            match cmd {
+                NotifyCmd::Show { title, body, sound } => {
+                    let clean_title = title
+                        .strip_prefix("EChat • ")
+                        .or_else(|| title.strip_prefix("EChat - "))
+                        .map(|s| format!("EChat • {s}"))
+                        .unwrap_or(title);
+                    let _ = Command::new("/usr/bin/osascript")
+                        .args(["-e", SCRIPT, &clean_title, &body, if sound { "1" } else { "0" }])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+                NotifyCmd::Shutdown => break,
+            }
+        }
+    }
 }
 
 #[cfg(windows)]

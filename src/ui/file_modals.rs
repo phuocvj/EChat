@@ -2,31 +2,32 @@ use chrono::Local;
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::Paragraph,
     Frame,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::App;
 use crate::media::{file_type_badge, format_bytes, MAX_FILES_PER_SEND};
+use crate::ui::exabind::{self, palette};
 use crate::ui::{centered_rect, render_input_line};
 
 pub fn render_send_files(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = &app.theme;
     let popup = centered_rect(76.min(area.width.saturating_sub(2).max(52)), 23, area);
-    frame.render_widget(Clear, popup);
 
     app.hitboxes.btn_pick_files = Rect::default();
 
     let count = app.pending_files.len();
-    let block = Block::default()
-        .title(format!(
-            " Gửi File Tài Liệu ({count}/{MAX_FILES_PER_SEND}) • Word, Excel, PPT, PDF, ZIP... "
-        ))
-        .borders(Borders::ALL)
-        .border_style(theme.border);
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let inner = exabind::render_panel(
+        frame,
+        popup,
+        &format!("Gửi File Tài Liệu ({count}/{MAX_FILES_PER_SEND}) • Word, Excel, PPT, PDF, ZIP..."),
+        palette::AQUA,
+        true,
+        true,
+        0.1,
+    );
 
     let [top_bar, quota_bar_area, list_area, caption_area, progress_area, footer_area] =
         Layout::vertical([
@@ -66,6 +67,8 @@ pub fn render_send_files(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     let summary = if count > 0 {
         format!("Tổng dung lượng gửi: {}", format_bytes(queued_bytes))
+    } else if cfg!(target_os = "macos") {
+        "Hoặc dán (Ctrl+V / ⌘V) đường dẫn file từ Finder".to_string()
     } else {
         "Hoặc dán (Ctrl+V) đường dẫn file từ Explorer".to_string()
     };
@@ -110,12 +113,14 @@ pub fn render_send_files(frame: &mut Frame, area: Rect, app: &mut App) {
     );
 
     // Queued files list (up to 5)
-    let list_block = Block::default()
-        .title(" Danh sách file chờ gửi ")
-        .borders(Borders::ALL)
-        .border_style(theme.border_inactive);
-    let list_inner = list_block.inner(list_area);
-    frame.render_widget(list_block, list_area);
+    let list_inner = exabind::render_sub_box(
+        frame,
+        list_area,
+        "Danh sách file chờ gửi",
+        palette::SKY,
+        false,
+        0.35,
+    );
 
     if app.pending_files.is_empty() {
         let empty = vec![
@@ -170,12 +175,14 @@ pub fn render_send_files(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 
     // Optional caption box
-    let cap_block = Block::default()
-        .title(" Lời nhắn kèm file (tuỳ chọn) ")
-        .borders(Borders::ALL)
-        .border_style(theme.border);
-    let cap_inner = cap_block.inner(caption_area);
-    frame.render_widget(cap_block, caption_area);
+    let cap_inner = exabind::render_sub_box(
+        frame,
+        caption_area,
+        "Lời nhắn kèm file (tuỳ chọn)",
+        palette::ROSE,
+        true,
+        0.65,
+    );
     frame.render_widget(
         Paragraph::new(render_input_line(
             &app.file_caption_input,
@@ -207,7 +214,7 @@ pub fn render_send_files(frame: &mut Frame, area: Rect, app: &mut App) {
             Span::styled(": chọn file  ", theme.muted),
             Span::styled("↑/↓", theme.key),
             Span::styled(": chọn  ", theme.muted),
-            Span::styled("Del", theme.key),
+            Span::styled(if cfg!(target_os = "macos") { "⌫/^D" } else { "Del" }, theme.key),
             Span::styled(": bỏ file  ", theme.muted),
             Span::styled("Enter", theme.key),
             Span::styled(": gửi ngay  ", theme.muted),
@@ -223,7 +230,6 @@ pub fn render_my_files(frame: &mut Frame, area: Rect, app: &mut App) {
     let popup_w = area.width.saturating_sub(4).clamp(62, 100);
     let popup_h = area.height.saturating_sub(3).clamp(18, 28);
     let popup = centered_rect(popup_w, popup_h, area);
-    frame.render_widget(Clear, popup);
 
     app.hitboxes.my_files_list_area = Rect::default();
     app.hitboxes.my_files_btn_download = Rect::default();
@@ -231,12 +237,15 @@ pub fn render_my_files(frame: &mut Frame, area: Rect, app: &mut App) {
     app.hitboxes.my_files_btn_delete = Rect::default();
     app.hitboxes.my_files_btn_refresh = Rect::default();
 
-    let block = Block::default()
-        .title(" Quản Lý File Đã Tải Lên & Bộ Nhớ Cá Nhân (100 MB) ")
-        .borders(Borders::ALL)
-        .border_style(theme.border);
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let inner = exabind::render_panel(
+        frame,
+        popup,
+        "Quản Lý File Đã Tải Lên & Bộ Nhớ Cá Nhân (100 MB)",
+        palette::AQUA,
+        true,
+        true,
+        0.15,
+    );
 
     let [quota_area, toolbar_area, list_area, footer_area] = Layout::vertical([
         Constraint::Length(2),
@@ -321,7 +330,11 @@ pub fn render_my_files(frame: &mut Frame, area: Rect, app: &mut App) {
     );
     frame.render_widget(
         Paragraph::new(Span::styled(
-            " [ x/Del: Xóa dọn bộ nhớ ] ",
+            if cfg!(target_os = "macos") {
+                " [ x/⌫: Xóa dọn bộ nhớ ] "
+            } else {
+                " [ x/Del: Xóa dọn bộ nhớ ] "
+            },
             theme.error,
         ))
         .alignment(Alignment::Center),
@@ -334,12 +347,14 @@ pub fn render_my_files(frame: &mut Frame, area: Rect, app: &mut App) {
     );
 
     // 3. Scrollable list of uploaded files
-    let list_block = Block::default()
-        .title(" Danh sách file đã upload (mới nhất ở trên) ")
-        .borders(Borders::ALL)
-        .border_style(theme.border_inactive);
-    let list_inner = list_block.inner(list_area);
-    frame.render_widget(list_block, list_area);
+    let list_inner = exabind::render_sub_box(
+        frame,
+        list_area,
+        "Danh sách file đã upload (mới nhất ở trên)",
+        palette::SKY,
+        false,
+        0.45,
+    );
 
     app.hitboxes.my_files_list_area = list_inner;
 
@@ -427,7 +442,7 @@ pub fn render_my_files(frame: &mut Frame, area: Rect, app: &mut App) {
     let footer = Line::from(vec![
         Span::styled("↑/↓", theme.key),
         Span::styled(": chọn  ", theme.muted),
-        Span::styled("x/Del", theme.error),
+        Span::styled(if cfg!(target_os = "macos") { "x/⌫" } else { "x/Del" }, theme.error),
         Span::styled(": xóa file dọn bộ nhớ  ", theme.muted),
         Span::styled("d/Enter", theme.key),
         Span::styled(": tải về  ", theme.muted),

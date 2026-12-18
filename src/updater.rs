@@ -127,8 +127,7 @@ pub fn schedule_deferred_delete(old_path: &Path) {
     }
 }
 
-/// Launch the newly updated `echat.exe` in a clean console window and let the old process exit
-/// immediately so Windows releases the file lock on `echat.exe.old`.
+/// Launch the newly updated executable and let the old process exit cleanly.
 pub fn launch_updated_binary(exe_path: &Path) {
     let passthrough_args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(windows)]
@@ -142,7 +141,15 @@ pub fn launch_updated_binary(exe_path: &Path) {
             .creation_flags(CREATE_NEW_CONSOLE)
             .spawn();
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        // Replace the current terminal process seamlessly on macOS/Linux
+        let _ = Command::new(exe_path).args(passthrough_args).exec();
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         use std::process::Command;
         let _ = Command::new(exe_path).args(passthrough_args).spawn();
@@ -166,6 +173,7 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     }
 }
 
+#[cfg(any(windows, test))]
 fn select_windows_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     // Prefer exact `echat.exe` (case-insensitive), then any `.exe` asset.
     assets
@@ -176,6 +184,95 @@ fn select_windows_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
                 .iter()
                 .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
         })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn select_macos_asset<'a>(assets: &'a [GhAsset], arch: &str) -> Option<&'a GhAsset> {
+    let is_raw_binary = |name: &str| {
+        let lower = name.to_ascii_lowercase();
+        !lower.ends_with(".exe")
+            && !lower.ends_with(".sql")
+            && !lower.ends_with(".txt")
+            && !lower.ends_with(".sha256")
+            && !lower.ends_with(".zip")
+            && !lower.ends_with(".tar.gz")
+            && !lower.ends_with(".dmg")
+            && !lower.ends_with(".pkg")
+    };
+
+    let arch_tokens: &[&str] = match arch {
+        "aarch64" => &["arm64", "aarch64"],
+        "x86_64" => &["x86_64", "amd64", "intel"],
+        _ => &[arch],
+    };
+
+    // 1. Exact macOS + arch match (e.g. echat-macos-arm64)
+    assets
+        .iter()
+        .find(|a| {
+            let l = a.name.to_ascii_lowercase();
+            is_raw_binary(&l)
+                && (l.contains("macos") || l.contains("darwin"))
+                && arch_tokens.iter().any(|t| l.contains(t))
+        })
+        // 2. Universal macOS binary (e.g. echat-macos-universal)
+        .or_else(|| {
+            assets.iter().find(|a| {
+                let l = a.name.to_ascii_lowercase();
+                is_raw_binary(&l)
+                    && (l.contains("macos") || l.contains("darwin"))
+                    && l.contains("universal")
+            })
+        })
+        // 3. Generic macOS binary (e.g. echat-macos)
+        .or_else(|| {
+            assets.iter().find(|a| {
+                let l = a.name.to_ascii_lowercase();
+                is_raw_binary(&l) && (l.contains("macos") || l.contains("darwin"))
+            })
+        })
+}
+
+fn select_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
+    #[cfg(windows)]
+    {
+        select_windows_asset(assets)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        select_macos_asset(assets, std::env::consts::ARCH)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        assets.iter().find(|a| {
+            let l = a.name.to_ascii_lowercase();
+            l.contains("linux") && !l.ends_with(".tar.gz") && !l.ends_with(".zip")
+        })
+    }
+}
+
+fn is_valid_binary_header(header: &[u8]) -> bool {
+    #[cfg(windows)]
+    {
+        header.len() >= 2 && &header[..2] == b"MZ"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        header.len() >= 4
+            && matches!(
+                &header[..4],
+                [0xCF, 0xFA, 0xED, 0xFE]
+                    | [0xCE, 0xFA, 0xED, 0xFE]
+                    | [0xFE, 0xED, 0xFA, 0xCF]
+                    | [0xFE, 0xED, 0xFA, 0xCE]
+                    | [0xCA, 0xFE, 0xBA, 0xBE]
+                    | [0xBE, 0xBA, 0xFE, 0xCA]
+            )
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        header.len() >= 4 && &header[..4] == b"\x7fELF"
+    }
 }
 
 fn build_http_client(timeout_secs: u64) -> Result<Client> {
@@ -224,11 +321,22 @@ pub async fn check_latest_release(repo: &str) -> Result<Option<ReleaseInfo>> {
         return Ok(None);
     }
 
-    let asset = select_windows_asset(&gh.assets).ok_or_else(|| {
-        anyhow!(
-            "Release {} chưa đính kèm file echat.exe trong Assets!",
-            gh.tag_name
-        )
+    let asset = select_platform_asset(&gh.assets).ok_or_else(|| {
+        #[cfg(target_os = "macos")]
+        {
+            anyhow!(
+                "Release {} chưa đính kèm file nhị phân macOS (ví dụ echat-macos-{}) trong Assets!",
+                gh.tag_name,
+                if std::env::consts::ARCH == "aarch64" { "arm64" } else { std::env::consts::ARCH }
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            anyhow!(
+                "Release {} chưa đính kèm file echat.exe trong Assets!",
+                gh.tag_name
+            )
+        }
     })?;
 
     let version = gh
@@ -297,13 +405,13 @@ where
     })?;
 
     let mut downloaded: u64 = 0;
-    let mut first_two_bytes = [0u8; 2];
+    let mut header_bytes = [0u8; 4];
     let mut header_len = 0usize;
 
     while let Some(chunk) = resp.chunk().await.context("Lỗi mạng khi đang tải bản cập nhật")? {
-        if header_len < 2 {
-            let take = (2 - header_len).min(chunk.len());
-            first_two_bytes[header_len..header_len + take].copy_from_slice(&chunk[..take]);
+        if header_len < 4 {
+            let take = (4 - header_len).min(chunk.len());
+            header_bytes[header_len..header_len + take].copy_from_slice(&chunk[..take]);
             header_len += take;
         }
         file.write_all(&chunk)
@@ -314,11 +422,11 @@ where
     file.flush()?;
     drop(file);
 
-    // Basic integrity checks: valid Windows PE header ('MZ') and sane file size
-    if header_len < 2 || &first_two_bytes != b"MZ" {
+    // Basic integrity checks: valid executable magic header and sane file size
+    if !is_valid_binary_header(&header_bytes[..header_len]) {
         let _ = fs::remove_file(&new_path);
         return Err(anyhow!(
-            "File tải về không phải file .exe hợp lệ (thiếu MZ header)"
+            "File tải về không phải file thực thi hợp lệ cho hệ điều hành này"
         ));
     }
     if downloaded < 100_000 {
@@ -335,7 +443,14 @@ where
         ));
     }
 
-    // Windows allows renaming a currently running .exe to a unique backup name, then moving the new .exe into place.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&new_path, fs::Permissions::from_mode(0o755))
+            .context("Không thể cấp quyền thực thi cho bản cập nhật mới")?;
+    }
+
+    // Rename the currently running binary to a unique backup name, then move the new binary into place.
     if old_path.exists() {
         let _ = fs::remove_file(&old_path);
     }
@@ -349,10 +464,10 @@ where
     }
 
     if let Err(e) = fs::rename(&new_path, &current_exe) {
-        // Roll back so the user is never left without echat.exe
+        // Roll back so the user is never left without the binary
         let _ = fs::rename(&old_path, &current_exe);
         let _ = fs::remove_file(&new_path);
-        return Err(anyhow!("Không thể thay thế file echat.exe mới ({e})"));
+        return Err(anyhow!("Không thể thay thế file thực thi mới ({e})"));
     }
 
     Ok((current_exe, old_path))
@@ -396,5 +511,28 @@ mod tests {
         ];
         let picked = select_windows_asset(&assets).unwrap();
         assert_eq!(picked.name, "echat.exe");
+    }
+
+    #[test]
+    fn picks_macos_arch_asset_first() {
+        let assets = vec![
+            GhAsset {
+                name: "echat.exe".into(),
+                browser_download_url: "https://example.com/echat.exe".into(),
+                size: 10,
+            },
+            GhAsset {
+                name: "echat-macos-universal".into(),
+                browser_download_url: "https://example.com/universal".into(),
+                size: 20,
+            },
+            GhAsset {
+                name: "echat-macos-arm64".into(),
+                browser_download_url: "https://example.com/arm64".into(),
+                size: 30,
+            },
+        ];
+        assert_eq!(select_macos_asset(&assets, "aarch64").unwrap().name, "echat-macos-arm64");
+        assert_eq!(select_macos_asset(&assets, "x86_64").unwrap().name, "echat-macos-universal");
     }
 }

@@ -1,24 +1,26 @@
 use ratatui::{
     layout::{Alignment, Rect},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::Paragraph,
     Frame,
 };
 
 use crate::app::{App, CreateRoomField};
+use crate::ui::exabind::{self, palette};
 use crate::ui::{centered_rect, render_input_line};
 
 pub fn render_create_private_room(frame: &mut Frame, area: Rect, app: &App) {
     let theme = &app.theme;
     let popup = centered_rect(60, 14, area);
-    frame.render_widget(Clear, popup);
-
-    let block = Block::default()
-        .title(" Tạo Phòng Private Mới ")
-        .borders(Borders::ALL)
-        .border_style(theme.border);
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let inner = exabind::render_panel(
+        frame,
+        popup,
+        "Tạo Phòng Private Mới",
+        palette::LAVENDER,
+        true,
+        true,
+        0.1,
+    );
 
     let x = inner.x + 2;
     let w = inner.width.saturating_sub(4);
@@ -43,16 +45,14 @@ pub fn render_create_private_room(frame: &mut Frame, area: Rect, app: &App) {
         height: 3,
     };
     let name_focused = app.create_room_field == CreateRoomField::Name;
-    let name_block = Block::default()
-        .title(" Tên phòng (2-40 ký tự) ")
-        .borders(Borders::ALL)
-        .border_style(if name_focused {
-            theme.border
-        } else {
-            theme.border_inactive
-        });
-    let name_inner = name_block.inner(name_rect);
-    frame.render_widget(name_block, name_rect);
+    let name_inner = exabind::render_sub_box(
+        frame,
+        name_rect,
+        "Tên phòng (2-40 ký tự)",
+        palette::SKY,
+        name_focused,
+        0.3,
+    );
     frame.render_widget(
         Paragraph::new(render_input_line(
             &app.create_room_name,
@@ -73,16 +73,14 @@ pub fn render_create_private_room(frame: &mut Frame, area: Rect, app: &App) {
         height: 3,
     };
     let desc_focused = app.create_room_field == CreateRoomField::Description;
-    let desc_block = Block::default()
-        .title(" Mô tả (tuỳ chọn) ")
-        .borders(Borders::ALL)
-        .border_style(if desc_focused {
-            theme.border
-        } else {
-            theme.border_inactive
-        });
-    let desc_inner = desc_block.inner(desc_rect);
-    frame.render_widget(desc_block, desc_rect);
+    let desc_inner = exabind::render_sub_box(
+        frame,
+        desc_rect,
+        "Mô tả (tuỳ chọn)",
+        palette::MINT,
+        desc_focused,
+        0.6,
+    );
     frame.render_widget(
         Paragraph::new(render_input_line(
             &app.create_room_desc,
@@ -117,14 +115,15 @@ pub fn render_create_private_room(frame: &mut Frame, area: Rect, app: &App) {
 pub fn render_join_private_room(frame: &mut Frame, area: Rect, app: &App) {
     let theme = &app.theme;
     let popup = centered_rect(54, 10, area);
-    frame.render_widget(Clear, popup);
-
-    let block = Block::default()
-        .title(" Tham Gia Phòng Private Bằng Mã ")
-        .borders(Borders::ALL)
-        .border_style(theme.border);
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let inner = exabind::render_panel(
+        frame,
+        popup,
+        "Tham Gia Phòng Private Bằng Mã",
+        palette::LAVENDER,
+        true,
+        true,
+        0.2,
+    );
 
     let x = inner.x + 2;
     let w = inner.width.saturating_sub(4);
@@ -148,12 +147,14 @@ pub fn render_join_private_room(frame: &mut Frame, area: Rect, app: &App) {
         height: 3,
     };
     let len = app.join_code_input.as_str().len();
-    let code_block = Block::default()
-        .title(format!(" Mã phòng ({len}/6) "))
-        .borders(Borders::ALL)
-        .border_style(theme.border);
-    let code_inner = code_block.inner(code_rect);
-    frame.render_widget(code_block, code_rect);
+    let code_inner = exabind::render_sub_box(
+        frame,
+        code_rect,
+        &format!("Mã phòng ({len}/6)"),
+        palette::MINT,
+        true,
+        0.5,
+    );
     frame.render_widget(
         Paragraph::new(render_input_line(
             &app.join_code_input,
@@ -187,19 +188,21 @@ pub fn render_join_private_room(frame: &mut Frame, area: Rect, app: &App) {
 pub fn render_set_announcement(frame: &mut Frame, area: Rect, app: &App) {
     let theme = &app.theme;
     let popup = centered_rect(66, 11, area);
-    frame.render_widget(Clear, popup);
 
     let room_name = app
         .active_room()
         .map(|r| r.name.as_str())
         .unwrap_or("Phòng");
 
-    let block = Block::default()
-        .title(format!(" Ghim Thông Báo • {room_name} "))
-        .borders(Borders::ALL)
-        .border_style(theme.warning);
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let inner = exabind::render_panel(
+        frame,
+        popup,
+        &format!("Ghim Thông Báo • {room_name}"),
+        palette::PEACH,
+        true,
+        true,
+        0.2,
+    );
 
     let x = inner.x + 2;
     let w = inner.width.saturating_sub(4);
@@ -223,12 +226,14 @@ pub fn render_set_announcement(frame: &mut Frame, area: Rect, app: &App) {
         height: 3,
     };
     let count = app.announcement_input.as_str().chars().count();
-    let input_block = Block::default()
-        .title(format!(" Nội dung thông báo ({count}/300) "))
-        .borders(Borders::ALL)
-        .border_style(theme.border);
-    let input_inner = input_block.inner(input_rect);
-    frame.render_widget(input_block, input_rect);
+    let input_inner = exabind::render_sub_box(
+        frame,
+        input_rect,
+        &format!("Nội dung thông báo ({count}/300)"),
+        palette::SKY,
+        true,
+        0.5,
+    );
     frame.render_widget(
         Paragraph::new(render_input_line(
             &app.announcement_input,

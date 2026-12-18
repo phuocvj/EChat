@@ -1,6 +1,10 @@
 # EChat Supabase Configuration
-# Copy this file to `echat.toml` next to `echat.exe` (or configure directly inside the app).
+# Copy this file to `echat.toml` next to the binary (or configure directly inside the app).
 # You can find both values in Supabase Dashboard -> Project Settings -> API.
 
 supabase_url = "https://YOUR-PROJECT-ID.supabase.co"
 supabase_anon_key = "YOUR-SUPABASE-ANON-PUBLIC-KEY"
+
+# Optional: must match the value embedded in your other devices' builds (e.g. echat.build.toml
+# or GitHub Secret ECHAT_BUILD_ROOM_KDF_DOMAIN) so group/room messages decrypt identically.
+# room_kdf_domain = "echat-e2ee-v1-room-domain::v1"

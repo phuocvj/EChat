@@ -1,10 +1,10 @@
 mod app;
 mod clipboard;
 mod config;
-mod effects;
 mod console;
 mod crypto;
 mod dpapi;
+mod effects;
 mod input;
 mod media;
 mod models;
@@ -25,6 +25,15 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
+#[cfg(target_os = "macos")]
+use crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(target_os = "macos")]
+static KEYBOARD_ENHANCEMENT_ACTIVE: AtomicBool = AtomicBool::new(false);
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -54,7 +63,11 @@ struct Cli {
     #[arg(long)]
     repo: Option<String>,
 
-    /// Check GitHub Releases and self-update echat.exe immediately
+    /// Room E2EE KDF domain (must match across all devices for group chat decryption)
+    #[arg(long)]
+    room_domain: Option<String>,
+
+    /// Check GitHub Releases and self-update immediately
     #[arg(long)]
     update: bool,
 }
@@ -65,8 +78,13 @@ async fn main() -> Result<()> {
     updater::cleanup_old_binary();
 
     let cli = Cli::parse();
-    let (cfg, cfg_path, saved_session) =
-        load_config(cli.config.as_deref(), cli.url, cli.key, cli.repo);
+    let (cfg, cfg_path, saved_session) = load_config(
+        cli.config.as_deref(),
+        cli.url,
+        cli.key,
+        cli.repo,
+        cli.room_domain,
+    );
 
     if cli.update {
         return run_cli_update(&cfg).await;
@@ -88,12 +106,30 @@ async fn main() -> Result<()> {
         EnableBracketedPaste,
         EnableFocusChange
     )?;
+    #[cfg(target_os = "macos")]
+    {
+        if crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
+            && execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok()
+        {
+            KEYBOARD_ENHANCEMENT_ACTIVE.store(true, Ordering::Relaxed);
+        }
+    }
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
+    // Query terminal graphics protocol (Kitty / iTerm2 / Sixel / Halfblocks) and exact cell font size
+    // after entering alternate screen and before reading any terminal events.
+    let image_picker = ratatui_image::picker::Picker::from_query_stdio()
+        .unwrap_or_else(|_| ratatui_image::picker::Picker::from_fontsize((10, 20)));
+
     let (tx, mut rx) = mpsc::unbounded_channel::<BackendEvent>();
     let mut app = App::new(cfg, cfg_path, saved_session, tx);
+    app.image_picker = image_picker;
 
     let run_result = run_loop(&mut terminal, &mut app, &mut rx).await;
 
@@ -151,6 +187,12 @@ async fn run_cli_update(cfg: &config::AppConfig) -> Result<()> {
 }
 
 fn restore_terminal() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        if KEYBOARD_ENHANCEMENT_ACTIVE.swap(false, Ordering::Relaxed) {
+            let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+        }
+    }
     disable_raw_mode()?;
     execute!(
         io::stdout(),
@@ -167,6 +209,7 @@ async fn run_loop(
     app: &mut App,
     rx: &mut mpsc::UnboundedReceiver<BackendEvent>,
 ) -> Result<()> {
+    let mut prev_overlay_was_viewer = false;
     loop {
         // Drain all completed async backend events before drawing
         while let Ok(ev) = rx.try_recv() {
@@ -174,6 +217,13 @@ async fn run_loop(
         }
 
         app.on_tick();
+        let is_viewer = app.overlay == crate::app::Overlay::ImageViewer;
+        if prev_overlay_was_viewer && !is_viewer {
+            // Ensure Kitty/Sixel/iTerm2 viewer graphics are cleanly cleared when closing viewer
+            let _ = terminal.clear();
+        }
+        prev_overlay_was_viewer = is_viewer;
+
         terminal.draw(|frame| ui::render(frame, app))?;
 
         if app.should_quit {
@@ -183,7 +233,9 @@ async fn run_loop(
         // Poll terminal input without blocking async tasks
         if event::poll(Duration::from_millis(50))? {
             match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                Event::Key(key)
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
                     app.set_window_focused(true);
                     app.handle_key(key);
                 }

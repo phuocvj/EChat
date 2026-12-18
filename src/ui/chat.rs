@@ -4,16 +4,22 @@ use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::Paragraph,
     Frame,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, ChatFocus, MessageActionTarget, Overlay, ReplyTarget, SidebarTab};
 use crate::config::ChatUiStyle;
-use crate::media::{file_type_badge, format_bytes};
+use crate::media::{decode_square_image, file_type_badge, format_bytes, render_square_thumb_lines};
 use crate::models::AttachmentMeta;
+use crate::ui::exabind::{self, palette};
 use crate::ui::render_multiline_input;
+use ratatui_image::picker::Picker;
+use ratatui_image::protocol::Protocol;
+use ratatui_image::{FilterType, Image as RatatuiImage, Resize};
+use std::collections::HashMap;
+use uuid::Uuid;
 
 const RECALLED_TEXT: &str = "🚫 Tin nhắn này đã bị thu hồi";
 const EDIT_BTN: &str = "Sửa";
@@ -44,6 +50,11 @@ struct RenderedChatLine {
     animation: Option<(Effect, usize, usize)>, // Effect, body column, body width
     line: Line<'static>,
     hit: Option<ChatHit>,
+    /// Per-column clickable image/file hitboxes: (col_offset_from_msg_inner_x, width, hit)
+    col_hits: Vec<(u16, u16, ChatHit)>,
+    /// Native terminal HD pixel image anchors starting on this row:
+    /// (col_offset_from_msg_inner_x, width_cols, height_rows, attachment_id)
+    graphic_anchors: Vec<(u16, u16, u16, Uuid)>,
     msg_text: Option<String>,
     reply_target: Option<ReplyTarget>,
     own_action: Option<OwnMsgAction>,
@@ -55,6 +66,8 @@ impl RenderedChatLine {
             animation: None,
             line,
             hit: None,
+            col_hits: Vec::new(),
+            graphic_anchors: Vec::new(),
             msg_text: None,
             reply_target: None,
             own_action: None,
@@ -78,6 +91,7 @@ struct ChatCacheKey {
     ui_style: ChatUiStyle,
     has_more: bool,
     loading_older: bool,
+    thumb_cache_rev: u64,
 }
 
 /// O(1) viewport-cached rendered lines for ultra-smooth infinite scrolling across thousands of messages.
@@ -96,8 +110,12 @@ impl ChatLayoutCache {
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let sidebar_width = area.width.clamp(28, 36);
-    let [sidebar_area, chat_area] =
-        Layout::horizontal([Constraint::Length(sidebar_width), Constraint::Min(24)]).areas(area);
+    let [sidebar_area, _gutter, chat_area] = Layout::horizontal([
+        Constraint::Length(sidebar_width),
+        Constraint::Length(1),
+        Constraint::Min(24),
+    ])
+    .areas(area);
 
     app.hitboxes.sidebar_area = sidebar_area;
     app.hitboxes.btn_join_room = Rect::default();
@@ -133,20 +151,23 @@ fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
     let sidebar_focused = app.chat_focus == ChatFocus::Sidebar;
 
     let title = match &app.session {
-        Some(s) => format!(" EChat • @{} ", s.username),
-        None => " EChat ".to_string(),
+        Some(s) => format!("EChat • @{}", s.username),
+        None => "EChat".to_string(),
     };
-
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(if sidebar_focused {
-            theme.border
-        } else {
-            theme.border_inactive
-        });
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let sidebar_accent = match app.sidebar_tab {
+        SidebarTab::Friends => palette::SKY,
+        SidebarTab::Rooms => palette::MINT,
+        SidebarTab::Private => palette::LAVENDER,
+    };
+    let inner = exabind::render_panel(
+        frame,
+        area,
+        &title,
+        sidebar_accent,
+        sidebar_focused,
+        false,
+        0.0,
+    );
 
     if inner.height < 5 || inner.width < 12 {
         return;
@@ -653,15 +674,22 @@ fn render_friend_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
         None => " Chat 1-1 • 🔐 E2EE ".to_string(),
     };
 
-    let msg_block = Block::default()
-        .title(header_title)
-        .borders(Borders::ALL)
-        .border_style(theme.border_inactive);
-    let msg_inner = msg_block.inner(messages_outer);
-    frame.render_widget(msg_block, messages_outer);
+    let chat_active = app.chat_focus == ChatFocus::Composer && app.overlay == Overlay::None;
+    let msg_inner = exabind::render_panel(
+        frame,
+        messages_outer,
+        &header_title,
+        palette::MINT,
+        chat_active,
+        false,
+        0.33,
+    );
 
     if let Some(friend) = active_friend {
-        let messages = app.active_messages();
+        let messages = app
+            .messages_by_friend
+            .get(&friend.user_id)
+            .map_or(&[][..], Vec::as_slice);
         if messages.is_empty() {
             let empty = vec![
                 Line::default(),
@@ -700,22 +728,24 @@ fn render_friend_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
                 }
             });
             let peer_last_read_id = friend.peer_last_read_id;
-            let cache_key = ChatCacheKey {
-                conv_kind: 0,
-                conv_id_lo: id_lo,
-                conv_id_hi: id_hi,
-                msg_count: messages.len(),
-                first_id: messages.first().map_or(0, |m| m.id),
-                last_id: messages.last().map_or(0, |m| m.id),
-                read_count,
-                recalled_count,
-                edited_sig,
-                peer_last_read_id,
-                pane_width,
-                ui_style,
-                has_more,
-                loading_older,
-            };
+    let font_size = app.image_picker.font_size();
+    let cache_key = ChatCacheKey {
+        conv_kind: 0,
+        conv_id_lo: id_lo,
+        conv_id_hi: id_hi,
+        msg_count: messages.len(),
+        first_id: messages.first().map_or(0, |m| m.id),
+        last_id: messages.last().map_or(0, |m| m.id),
+        read_count,
+        recalled_count,
+        edited_sig,
+        peer_last_read_id,
+        pane_width,
+        ui_style,
+        has_more,
+        loading_older,
+        thumb_cache_rev: app.thumb_cache_rev,
+    };
 
             if app.chat_layout_cache.key.as_ref() != Some(&cache_key) {
                 let mut rendered_lines: Vec<RenderedChatLine> =
@@ -831,7 +861,10 @@ fn render_friend_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
                         &msg.content,
                         &msg.attachments,
                         pane_width,
+                        font_size,
                         theme,
+                        &app.thumb_cache,
+                        &mut app.inline_thumb_lines,
                     );
 
                     prev_sender = Some(msg.sender_id);
@@ -850,6 +883,7 @@ fn render_friend_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
             } else {
                 None
             };
+            let suppress_graphics = app.overlay != Overlay::None || app.show_update_modal;
             render_scrolled_lines(
                 frame,
                 msg_inner,
@@ -870,6 +904,10 @@ fn render_friend_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
                 &mut app.chat_screen_rows,
                 selection,
                 &app.theme,
+                &app.thumb_cache,
+                &app.image_picker,
+                &mut app.inline_image_protocols,
+                suppress_graphics,
             );
         }
     } else {
@@ -910,7 +948,11 @@ fn render_friend_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
         app,
         app.active_friend_id.is_some(),
         false,
-        "Nhập tin nhắn... (Enter: gửi • Ctrl+Enter / Ctrl+J: xuống dòng)",
+        if cfg!(target_os = "macos") {
+            "Nhập tin nhắn... (Enter: gửi • Ctrl+J / ⌥Enter: xuống dòng)"
+        } else {
+            "Nhập tin nhắn... (Enter: gửi • Ctrl+Enter / Ctrl+J: xuống dòng)"
+        },
         "Chọn một bạn bè để bắt đầu trò chuyện",
     );
 }
@@ -986,12 +1028,21 @@ fn render_room_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
         }
     };
 
-    let msg_block = Block::default()
-        .title(header_title)
-        .borders(Borders::ALL)
-        .border_style(theme.border_inactive);
-    let full_inner = msg_block.inner(messages_outer);
-    frame.render_widget(msg_block, messages_outer);
+    let room_accent = if app.sidebar_tab == SidebarTab::Private {
+        palette::LAVENDER
+    } else {
+        palette::MINT
+    };
+    let chat_active = app.chat_focus == ChatFocus::Composer && app.overlay == Overlay::None;
+    let full_inner = exabind::render_panel(
+        frame,
+        messages_outer,
+        &header_title,
+        room_accent,
+        chat_active,
+        false,
+        0.33,
+    );
 
     let Some(room) = active_room else {
         let lines = if app.sidebar_tab == SidebarTab::Private {
@@ -1166,7 +1217,10 @@ fn render_room_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
     };
 
     // Joined room: render chat transcript
-    let messages = app.active_room_messages();
+    let messages = app
+        .room_messages
+        .get(&room.id)
+        .map_or(&[][..], Vec::as_slice);
     if messages.is_empty() {
         let mut empty = vec![
             Line::default(),
@@ -1227,6 +1281,7 @@ fn render_room_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
                 acc
             }
         });
+        let font_size = app.image_picker.font_size();
         let cache_key = ChatCacheKey {
             conv_kind: 1,
             conv_id_lo: room.id as u64,
@@ -1242,6 +1297,7 @@ fn render_room_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
             ui_style,
             has_more,
             loading_older,
+            thumb_cache_rev: app.thumb_cache_rev,
         };
 
         if app.chat_layout_cache.key.as_ref() != Some(&cache_key) {
@@ -1360,7 +1416,10 @@ fn render_room_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
                     &msg.content,
                     &msg.attachments,
                     pane_width,
+                    font_size,
                     theme,
+                    &app.thumb_cache,
+                    &mut app.inline_thumb_lines,
                 );
 
                 prev_sender = Some(msg.sender_id);
@@ -1379,6 +1438,7 @@ fn render_room_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             None
         };
+        let suppress_graphics = app.overlay != Overlay::None || app.show_update_modal;
         render_scrolled_lines(
             frame,
             msg_inner,
@@ -1399,6 +1459,10 @@ fn render_room_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
             &mut app.chat_screen_rows,
             selection,
             &app.theme,
+            &app.thumb_cache,
+            &app.image_picker,
+            &mut app.inline_image_protocols,
+            suppress_graphics,
         );
     }
 
@@ -1409,7 +1473,11 @@ fn render_room_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
         app,
         can_chat,
         room.is_muted,
-        &format!("Nhắn vào {}... (Ctrl+Enter / Ctrl+J: xuống dòng)", room.name),
+        &if cfg!(target_os = "macos") {
+            format!("Nhắn vào {}... (Ctrl+J / ⌥Enter: xuống dòng)", room.name)
+        } else {
+            format!("Nhắn vào {}... (Ctrl+Enter / Ctrl+J: xuống dòng)", room.name)
+        },
         "🔇 Bạn đang bị chủ phòng cấm chat (Muted) trong phòng này",
     );
 }
@@ -1538,24 +1606,25 @@ fn render_composer(
         " Nhắn tin ".to_string()
     };
 
-    let border_style = if is_muted {
-        theme.error
+    let composer_accent = if is_muted {
+        palette::CORAL
     } else if app.editing_message.is_some() {
-        theme.warning
+        palette::PEACH
     } else if app.replying_to.is_some() {
-        theme.accent
-    } else if composer_focused {
-        theme.border
+        palette::SKY
     } else {
-        theme.border_inactive
+        palette::ROSE
     };
 
-    let composer_block = Block::default()
-        .title(composer_title)
-        .borders(Borders::ALL)
-        .border_style(border_style);
-    let composer_inner = composer_block.inner(composer_box);
-    frame.render_widget(composer_block, composer_box);
+    let composer_inner = exabind::render_panel(
+        frame,
+        composer_box,
+        &composer_title,
+        composer_accent,
+        composer_focused && app.overlay == Overlay::None,
+        false,
+        0.66,
+    );
 
     // Compact clickable [ 📋 Dán ] pill on top-right of composer border
     if enabled && composer_box.width >= 26 {
@@ -1601,18 +1670,36 @@ fn render_composer(
 }
 
 pub fn render_effects(frame: &mut Frame, area: Rect, app: &mut App, selected: usize) {
-    let popup = super::centered_rect(34, 8, area);
-    let panel = Block::bordered().title(" Hiệu ứng tin nhắn ").border_style(app.theme.border);
-    let inner = panel.inner(popup);
-    frame.render_widget(ratatui::widgets::Clear, popup);
-    frame.render_widget(panel, popup);
+    let popup = super::centered_rect(46, 9, area);
+    let inner = exabind::render_panel(
+        frame,
+        popup,
+        "Hiệu ứng tin nhắn",
+        palette::ORCHID,
+        true,
+        true,
+        0.15,
+    );
     app.hitboxes.effect_rows.clear();
     let start = (selected + 1).saturating_sub(inner.height as usize);
+    let tick = effects::phase();
+    let sample = "Xin chào! ✦";
+    let sample_w = str_width(sample) as u16;
     for (row, effect) in Effect::ALL.iter().copied().skip(start).take(inner.height as usize).enumerate() {
         let rect = Rect::new(inner.x, inner.y + row as u16, inner.width, 1);
         let style = if start + row == selected { app.theme.selected_row } else { app.theme.text };
         let mark = if effect == app.composer_effect { "✓ " } else { "  " };
-        frame.render_widget(Paragraph::new(format!("{mark}{}", effect.label())).style(style), rect);
+        let label = format!("{mark}{}", effect.label());
+        frame.render_widget(Paragraph::new(label).style(style), rect);
+
+        // Live animated tachyonfx preview on the right side of each effect row
+        if effect != Effect::Plain && inner.width >= sample_w + 20 {
+            let preview_x = inner.x + inner.width.saturating_sub(sample_w + 1);
+            let preview_rect = Rect::new(preview_x, rect.y, sample_w, 1);
+            frame.render_widget(Paragraph::new(sample).style(style), preview_rect);
+            effects::paint(frame.buffer_mut(), preview_rect, effect, tick, row);
+        }
+
         app.hitboxes.effect_rows.push((rect, effect));
     }
 }
@@ -1666,6 +1753,195 @@ fn preview_for_reply(content: &str, attachments: &[AttachmentMeta]) -> String {
     }
 }
 
+struct InlineVisualRow {
+    spans: Vec<Span<'static>>,
+    width: usize,
+    hits: Vec<(usize, usize, Uuid)>,
+    anchors: Vec<(usize, u16, u16, Uuid)>,
+}
+
+enum ModernBodyRow {
+    Text {
+        text: String,
+        style: Style,
+        hit: Option<ChatHit>,
+    },
+    Visual(InlineVisualRow),
+}
+
+fn build_placeholder_square(side_cols: usize, rows: usize) -> Vec<Vec<Span<'static>>> {
+    let inner = side_cols.saturating_sub(2);
+    let border_style = Style::default()
+        .fg(Color::Rgb(84, 96, 118))
+        .bg(Color::Rgb(22, 26, 36));
+    let fill_style = Style::default()
+        .fg(Color::Rgb(150, 164, 186))
+        .bg(Color::Rgb(22, 26, 36));
+    let mut out = Vec::with_capacity(rows);
+    let mid = rows / 2;
+    for r in 0..rows {
+        if r == 0 {
+            out.push(vec![Span::styled(
+                format!("┌{}┐", "─".repeat(inner)),
+                border_style,
+            )]);
+        } else if r + 1 == rows {
+            out.push(vec![Span::styled(
+                format!("└{}┘", "─".repeat(inner)),
+                border_style,
+            )]);
+        } else if r == mid {
+            let label = if inner >= 10 { "📷 Tải..." } else { "📷" };
+            let lw = str_width(label);
+            let left = inner.saturating_sub(lw) / 2;
+            let right = inner.saturating_sub(lw + left);
+            out.push(vec![
+                Span::styled("│", border_style),
+                Span::styled(
+                    format!("{}{}{}", " ".repeat(left), label, " ".repeat(right)),
+                    fill_style,
+                ),
+                Span::styled("│", border_style),
+            ]);
+        } else {
+            out.push(vec![
+                Span::styled("│", border_style),
+                Span::styled(" ".repeat(inner), fill_style),
+                Span::styled("│", border_style),
+            ]);
+        }
+    }
+    out
+}
+
+fn square_cell_size(font_size: (u16, u16), target_rows: usize, max_cols: usize) -> (usize, usize) {
+    let fw = font_size.0.max(1) as f32;
+    let fh = font_size.1.max(1) as f32;
+    let mut rows = target_rows.max(4);
+    let mut cols = ((rows as f32 * fh) / fw).round() as usize;
+    if cols > max_cols {
+        cols = max_cols.max(6);
+        rows = ((cols as f32 * fw) / fh).round().max(3.0) as usize;
+    }
+    (cols.max(6), rows.max(3))
+}
+
+fn get_or_build_square_tile(
+    att_id: Uuid,
+    cols: u16,
+    rows: u16,
+    thumb_cache: &HashMap<Uuid, Vec<u8>>,
+    inline_cache: &mut HashMap<(Uuid, u16, u16), Vec<Line<'static>>>,
+) -> Option<Vec<Line<'static>>> {
+    let key = (att_id, cols, rows);
+    if let Some(lines) = inline_cache.get(&key) {
+        return Some(lines.clone());
+    }
+    let raw = thumb_cache.get(&att_id)?;
+    let lines = render_square_thumb_lines(raw, cols, rows).ok()?;
+    if lines.is_empty() {
+        return None;
+    }
+    if inline_cache.len() >= 128 {
+        inline_cache.clear();
+    }
+    inline_cache.insert(key, lines.clone());
+    Some(lines)
+}
+
+fn build_inline_image_rows(
+    images: &[&AttachmentMeta],
+    max_cols: usize,
+    font_size: (u16, u16),
+    gap_bg: Option<Color>,
+    thumb_cache: &HashMap<Uuid, Vec<u8>>,
+    inline_cache: &mut HashMap<(Uuid, u16, u16), Vec<Line<'static>>>,
+) -> Vec<InlineVisualRow> {
+    if images.is_empty() || max_cols < 8 {
+        return Vec::new();
+    }
+
+    let (tile_cols, tile_rows, per_row) = if images.len() == 1 {
+        let (c, r) = square_cell_size(font_size, 10, max_cols.min(24));
+        (c, r, 1usize)
+    } else {
+        let (c2, r2) = square_cell_size(font_size, 7, max_cols);
+        if c2 * 2 + 1 <= max_cols {
+            (c2, r2, 2usize)
+        } else {
+            let (c1, r1) = square_cell_size(font_size, 8, max_cols.min(20));
+            (c1, r1, 1usize)
+        }
+    };
+    let gap_style = match gap_bg {
+        Some(bg) => Style::default().bg(bg),
+        None => Style::default(),
+    };
+
+    let mut out = Vec::new();
+    for (chunk_idx, chunk) in images.chunks(per_row).enumerate() {
+        if chunk_idx > 0 {
+            out.push(InlineVisualRow {
+                spans: vec![Span::styled(" ", gap_style)],
+                width: 1,
+                hits: Vec::new(),
+                anchors: Vec::new(),
+            });
+        }
+
+        let tiles: Vec<(Uuid, bool, Vec<Vec<Span<'static>>>)> = chunk
+            .iter()
+            .map(|att| {
+                if let Some(lines) = get_or_build_square_tile(
+                    att.id,
+                    tile_cols as u16,
+                    tile_rows as u16,
+                    thumb_cache,
+                    inline_cache,
+                ) {
+                    let rows_spans: Vec<Vec<Span<'static>>> =
+                        lines.into_iter().map(|l| l.spans).collect();
+                    (att.id, true, rows_spans)
+                } else {
+                    (att.id, false, build_placeholder_square(tile_cols, tile_rows))
+                }
+            })
+            .collect();
+
+        for r in 0..tile_rows {
+            let mut spans = Vec::new();
+            let mut hits = Vec::new();
+            let mut anchors = Vec::new();
+            let mut cur_col = 0usize;
+
+            for (t_idx, (att_id, has_thumb, tile_lines)) in tiles.iter().enumerate() {
+                if t_idx > 0 {
+                    spans.push(Span::styled(" ", gap_style));
+                    cur_col += 1;
+                }
+                if let Some(row_spans) = tile_lines.get(r) {
+                    spans.extend(row_spans.iter().cloned());
+                } else {
+                    spans.push(Span::styled(" ".repeat(tile_cols), gap_style));
+                }
+                hits.push((cur_col, tile_cols, *att_id));
+                if r == 0 && *has_thumb {
+                    anchors.push((cur_col, tile_cols as u16, tile_rows as u16, *att_id));
+                }
+                cur_col += tile_cols;
+            }
+
+            out.push(InlineVisualRow {
+                spans,
+                width: cur_col,
+                hits,
+                anchors,
+            });
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_chat_message(
     rendered_lines: &mut Vec<RenderedChatLine>,
@@ -1686,7 +1962,10 @@ fn push_chat_message(
     content: &str,
     attachments: &[AttachmentMeta],
     pane_width: usize,
+    font_size: (u16, u16),
     theme: &crate::theme::Theme,
+    thumb_cache: &HashMap<Uuid, Vec<u8>>,
+    inline_thumb_lines: &mut HashMap<(Uuid, u16, u16), Vec<Line<'static>>>,
 ) {
     let full_copy_text = if !is_recalled && !content.trim().is_empty() {
         Some(content.to_string())
@@ -1743,6 +2022,8 @@ fn push_chat_message(
                     animation: None,
                     line: Line::from(header_spans),
                     hit: None,
+                    col_hits: Vec::new(),
+                    graphic_anchors: Vec::new(),
                     msg_text: full_copy_text.clone(),
                     reply_target: effective_reply_target.clone(),
                     own_action: make_own(false),
@@ -1753,6 +2034,8 @@ fn push_chat_message(
                     line: Line::from(Span::styled(format!("{EDITED_TAG} "), edited_style))
                         .alignment(Alignment::Right),
                     hit: None,
+                    col_hits: Vec::new(),
+                    graphic_anchors: Vec::new(),
                     msg_text: full_copy_text.clone(),
                     reply_target: effective_reply_target.clone(),
                     own_action: make_own(false),
@@ -1771,6 +2054,8 @@ fn push_chat_message(
                         ),
                     ]),
                     hit: None,
+                    col_hits: Vec::new(),
+                    graphic_anchors: Vec::new(),
                     msg_text: None,
                     reply_target: None,
                     own_action: make_own(false),
@@ -1785,6 +2070,8 @@ fn push_chat_message(
                             Span::styled(q_line, theme.muted),
                         ]),
                         hit: None,
+                        col_hits: Vec::new(),
+                        graphic_anchors: Vec::new(),
                         msg_text: full_copy_text.clone(),
                         reply_target: effective_reply_target.clone(),
                         own_action: make_own(false),
@@ -1800,6 +2087,8 @@ fn push_chat_message(
                                 Span::styled(wrapped, theme.text),
                             ]),
                             hit: None,
+                            col_hits: Vec::new(),
+                            graphic_anchors: Vec::new(),
                             msg_text: full_copy_text.clone(),
                             reply_target: effective_reply_target.clone(),
                             own_action: make_own(false),
@@ -1811,9 +2100,12 @@ fn push_chat_message(
                         rendered_lines,
                         attachments,
                         body_width,
+                        font_size,
                         theme,
                         effective_reply_target.as_ref(),
                         make_own(false),
+                        thumb_cache,
+                        inline_thumb_lines,
                     );
                 }
             }
@@ -1831,6 +2123,8 @@ fn push_chat_message(
                     animation: None,
                     line: row_line,
                     hit: None,
+                    col_hits: Vec::new(),
+                    graphic_anchors: Vec::new(),
                     msg_text: None,
                     reply_target: None,
                     own_action: make_own(true),
@@ -1852,8 +2146,17 @@ fn push_chat_message(
             let bubble_max_inner = ((pane_width * 66) / 100)
                 .min(pane_width.saturating_sub(6))
                 .max(14);
+            let bubble_bg_preview = if is_me {
+                if is_recalled {
+                    Color::Rgb(34, 38, 48)
+                } else {
+                    Color::Rgb(26, 62, 108)
+                }
+            } else {
+                Color::Rgb(35, 39, 50)
+            };
 
-            let mut body_items: Vec<(String, Style, Option<ChatHit>)> = Vec::new();
+            let mut body_items: Vec<ModernBodyRow> = Vec::new();
             let text_fg = if is_me {
                 Style::default().fg(Color::Rgb(245, 249, 255))
             } else {
@@ -1871,7 +2174,11 @@ fn push_chat_message(
                     .fg(Color::Rgb(155, 165, 182))
                     .add_modifier(Modifier::ITALIC);
                 for wrapped in wrap_text(RECALLED_TEXT, bubble_max_inner) {
-                    body_items.push((wrapped, recalled_fg, None));
+                    body_items.push(ModernBodyRow::Text {
+                        text: wrapped,
+                        style: recalled_fg,
+                        hit: None,
+                    });
                 }
             } else {
                 if let Some((q_sender, q_text)) = reply_quote {
@@ -1879,13 +2186,21 @@ fn push_chat_message(
                         &format!("┃ ↩ {q_sender}: {q_text}"),
                         bubble_max_inner,
                     );
-                    body_items.push((q_str, quote_fg, None));
+                    body_items.push(ModernBodyRow::Text {
+                        text: q_str,
+                        style: quote_fg,
+                        hit: None,
+                    });
                 }
 
                 if !content.is_empty() {
                     let start = body_items.len();
                     for wrapped in wrap_text(content, bubble_max_inner) {
-                        body_items.push((wrapped, text_fg, None));
+                        body_items.push(ModernBodyRow::Text {
+                            text: wrapped,
+                            style: text_fg,
+                            hit: None,
+                        });
                     }
                     content_rows = start..body_items.len();
                 }
@@ -1897,24 +2212,40 @@ fn push_chat_message(
                         attachments.iter().filter(|a| !a.is_image()).collect();
 
                     if !images.is_empty() {
+                        for vrow in build_inline_image_rows(
+                            &images,
+                            bubble_max_inner,
+                            font_size,
+                            Some(bubble_bg_preview),
+                            thumb_cache,
+                            inline_thumb_lines,
+                        ) {
+                            body_items.push(ModernBodyRow::Visual(vrow));
+                        }
                         let total_orig: usize = images
                             .iter()
                             .map(|a| a.original_size.max(0) as usize)
                             .sum();
-                        let names: Vec<String> = images
-                            .iter()
-                            .enumerate()
-                            .map(|(i, a)| format!("{}:{}", i + 1, a.filename))
-                            .collect();
                         let first_id = images.first().map(|a| ChatHit::Image(a.id));
-                        let summary = format!(
-                            "📷 [{} ảnh • {} gốc] {}  (click xem)",
-                            images.len(),
-                            format_bytes(total_orig),
-                            names.join("  ")
-                        );
+                        let summary = if images.len() == 1 {
+                            format!(
+                                "📷 {} • {} (bấm xem lớn)",
+                                images[0].filename,
+                                format_bytes(total_orig)
+                            )
+                        } else {
+                            format!(
+                                "📷 {} ảnh • {} (bấm ảnh xem lớn)",
+                                images.len(),
+                                format_bytes(total_orig)
+                            )
+                        };
                         for wrapped in wrap_text(&summary, bubble_max_inner) {
-                            body_items.push((wrapped, theme.warning, first_id));
+                            body_items.push(ModernBodyRow::Text {
+                                text: wrapped,
+                                style: theme.muted,
+                                hit: first_id,
+                            });
                         }
                     }
 
@@ -1924,7 +2255,11 @@ fn push_chat_message(
                         let line_text =
                             format!("📄 {badge} {} ({size_str})  [click tải]", f.filename);
                         for wrapped in wrap_text(&line_text, bubble_max_inner) {
-                            body_items.push((wrapped, theme.accent, Some(ChatHit::File(f.id))));
+                            body_items.push(ModernBodyRow::Text {
+                                text: wrapped,
+                                style: theme.accent,
+                                hit: Some(ChatHit::File(f.id)),
+                            });
                         }
                     }
                 }
@@ -1932,7 +2267,10 @@ fn push_chat_message(
 
             let block_w = body_items
                 .iter()
-                .map(|(s, _, _)| str_width(s))
+                .map(|row| match row {
+                    ModernBodyRow::Text { text, .. } => str_width(text),
+                    ModernBodyRow::Visual(v) => v.width,
+                })
                 .max()
                 .unwrap_or(0)
                 .min(bubble_max_inner)
@@ -1990,6 +2328,8 @@ fn push_chat_message(
                         animation: None,
                         line: Line::from(hdr_spans).alignment(Alignment::Right),
                         hit: None,
+                        col_hits: Vec::new(),
+                        graphic_anchors: Vec::new(),
                         msg_text: full_copy_text.clone(),
                         reply_target: effective_reply_target.clone(),
                         own_action: make_own(false),
@@ -2000,6 +2340,8 @@ fn push_chat_message(
                         line: Line::from(Span::styled(format!("{EDITED_TAG} "), edited_style))
                             .alignment(Alignment::Right),
                         hit: None,
+                        col_hits: Vec::new(),
+                        graphic_anchors: Vec::new(),
                         msg_text: full_copy_text.clone(),
                         reply_target: effective_reply_target.clone(),
                         own_action: make_own(false),
@@ -2011,26 +2353,69 @@ fn push_chat_message(
                 let pad_prefix = " ".repeat(left_pad);
                 let body_col = left_pad + 1; // One bubble padding cell before the text.
 
-                for (index, (text, fg_style, hit)) in body_items.into_iter().enumerate() {
-                    let text_w = str_width(&text);
-                    let inner_pad = block_w.saturating_sub(text_w);
-                    let line = Line::from(vec![
-                        Span::raw(pad_prefix.clone()),
-                        Span::styled(" ", Style::default().bg(bubble_bg)),
-                        Span::styled(text, fg_style.bg(bubble_bg)),
-                        Span::styled(" ".repeat(inner_pad + 1), Style::default().bg(bubble_bg)),
-                        Span::styled("▐", Style::default().fg(accent_fg).bg(bubble_bg)),
-                        Span::raw(" "),
-                    ]);
-                    rendered_lines.push(RenderedChatLine {
-                        animation: (effect != Effect::Plain && content_rows.contains(&index))
-                            .then_some((effect, body_col, text_w)),
-                        line,
-                        hit,
-                        msg_text: full_copy_text.clone(),
-                        reply_target: effective_reply_target.clone(),
-                        own_action: make_own(false),
-                    });
+                for (index, item) in body_items.into_iter().enumerate() {
+                    match item {
+                        ModernBodyRow::Text { text, style: fg_style, hit } => {
+                            let text_w = str_width(&text);
+                            let inner_pad = block_w.saturating_sub(text_w);
+                            let line = Line::from(vec![
+                                Span::raw(pad_prefix.clone()),
+                                Span::styled(" ", Style::default().bg(bubble_bg)),
+                                Span::styled(text, fg_style.bg(bubble_bg)),
+                                Span::styled(" ".repeat(inner_pad + 1), Style::default().bg(bubble_bg)),
+                                Span::styled("▐", Style::default().fg(accent_fg).bg(bubble_bg)),
+                                Span::raw(" "),
+                            ]);
+                            rendered_lines.push(RenderedChatLine {
+                                animation: (effect != Effect::Plain && content_rows.contains(&index))
+                                    .then_some((effect, body_col, text_w)),
+                                line,
+                                hit,
+                                col_hits: Vec::new(),
+                                graphic_anchors: Vec::new(),
+                                msg_text: full_copy_text.clone(),
+                                reply_target: effective_reply_target.clone(),
+                                own_action: make_own(false),
+                            });
+                        }
+                        ModernBodyRow::Visual(v) => {
+                            let inner_pad = block_w.saturating_sub(v.width);
+                            let mut spans = Vec::with_capacity(v.spans.len() + 5);
+                            spans.push(Span::raw(pad_prefix.clone()));
+                            spans.push(Span::styled(" ", Style::default().bg(bubble_bg)));
+                            spans.extend(v.spans);
+                            spans.push(Span::styled(
+                                " ".repeat(inner_pad + 1),
+                                Style::default().bg(bubble_bg),
+                            ));
+                            spans.push(Span::styled("▐", Style::default().fg(accent_fg).bg(bubble_bg)));
+                            spans.push(Span::raw(" "));
+                            let col_hits = v
+                                .hits
+                                .into_iter()
+                                .map(|(off, w, id)| {
+                                    ((body_col + off) as u16, w as u16, ChatHit::Image(id))
+                                })
+                                .collect();
+                            let graphic_anchors = v
+                                .anchors
+                                .into_iter()
+                                .map(|(off, cols, rows, id)| {
+                                    ((body_col + off) as u16, cols, rows, id)
+                                })
+                                .collect();
+                            rendered_lines.push(RenderedChatLine {
+                                animation: None,
+                                line: Line::from(spans),
+                                hit: None,
+                                col_hits,
+                                graphic_anchors,
+                                msg_text: full_copy_text.clone(),
+                                reply_target: effective_reply_target.clone(),
+                                own_action: make_own(false),
+                            });
+                        }
+                    }
                 }
 
                 // Dedicated 1-row slot directly under bubble (shows ✓/✓✓ always, reveals [Thu hồi] [Xóa] on hover)
@@ -2046,6 +2431,8 @@ fn push_chat_message(
                         animation: None,
                         line: row_line,
                         hit: None,
+                        col_hits: Vec::new(),
+                        graphic_anchors: Vec::new(),
                         msg_text: None,
                         reply_target: None,
                         own_action: make_own(true),
@@ -2078,6 +2465,8 @@ fn push_chat_message(
                         animation: None,
                         line: Line::from(spans),
                         hit: None,
+                        col_hits: Vec::new(),
+                        graphic_anchors: Vec::new(),
                         msg_text: full_copy_text.clone(),
                         reply_target: effective_reply_target.clone(),
                         own_action: None,
@@ -2093,72 +2482,156 @@ fn push_chat_message(
                             Span::styled(EDITED_TAG, edited_style),
                         ]),
                         hit: None,
+                        col_hits: Vec::new(),
+                        graphic_anchors: Vec::new(),
                         msg_text: full_copy_text.clone(),
                         reply_target: effective_reply_target.clone(),
                         own_action: None,
                     });
                 }
 
-                for (index, (text, fg_style, hit)) in body_items.into_iter().enumerate() {
-                    let text_w = str_width(&text);
-                    let inner_pad = block_w.saturating_sub(text_w);
-                    let line = Line::from(vec![
-                        Span::raw(" "),
-                        Span::styled("▌", Style::default().fg(accent_fg).bg(bubble_bg)),
-                        Span::styled(" ", Style::default().bg(bubble_bg)),
-                        Span::styled(text, fg_style.bg(bubble_bg)),
-                        Span::styled(" ".repeat(inner_pad + 1), Style::default().bg(bubble_bg)),
-                    ]);
-                    rendered_lines.push(RenderedChatLine {
-                        animation: (effect != Effect::Plain && content_rows.contains(&index)).then_some((effect, 3, text_w)),
-                        line,
-                        hit,
-                        msg_text: full_copy_text.clone(),
-                        reply_target: effective_reply_target.clone(),
-                        own_action: None,
-                    });
+                for (index, item) in body_items.into_iter().enumerate() {
+                    match item {
+                        ModernBodyRow::Text { text, style: fg_style, hit } => {
+                            let text_w = str_width(&text);
+                            let inner_pad = block_w.saturating_sub(text_w);
+                            let line = Line::from(vec![
+                                Span::raw(" "),
+                                Span::styled("▌", Style::default().fg(accent_fg).bg(bubble_bg)),
+                                Span::styled(" ", Style::default().bg(bubble_bg)),
+                                Span::styled(text, fg_style.bg(bubble_bg)),
+                                Span::styled(" ".repeat(inner_pad + 1), Style::default().bg(bubble_bg)),
+                            ]);
+                            rendered_lines.push(RenderedChatLine {
+                                animation: (effect != Effect::Plain && content_rows.contains(&index))
+                                    .then_some((effect, 3, text_w)),
+                                line,
+                                hit,
+                                col_hits: Vec::new(),
+                                graphic_anchors: Vec::new(),
+                                msg_text: full_copy_text.clone(),
+                                reply_target: effective_reply_target.clone(),
+                                own_action: None,
+                            });
+                        }
+                        ModernBodyRow::Visual(v) => {
+                            let inner_pad = block_w.saturating_sub(v.width);
+                            let mut spans = Vec::with_capacity(v.spans.len() + 4);
+                            spans.push(Span::raw(" "));
+                            spans.push(Span::styled("▌", Style::default().fg(accent_fg).bg(bubble_bg)));
+                            spans.push(Span::styled(" ", Style::default().bg(bubble_bg)));
+                            spans.extend(v.spans);
+                            spans.push(Span::styled(
+                                " ".repeat(inner_pad + 1),
+                                Style::default().bg(bubble_bg),
+                            ));
+                            let col_hits = v
+                                .hits
+                                .into_iter()
+                                .map(|(off, w, id)| {
+                                    ((3 + off) as u16, w as u16, ChatHit::Image(id))
+                                })
+                                .collect();
+                            let graphic_anchors = v
+                                .anchors
+                                .into_iter()
+                                .map(|(off, cols, rows, id)| ((3 + off) as u16, cols, rows, id))
+                                .collect();
+                            rendered_lines.push(RenderedChatLine {
+                                animation: None,
+                                line: Line::from(spans),
+                                hit: None,
+                                col_hits,
+                                graphic_anchors,
+                                msg_text: full_copy_text.clone(),
+                                reply_target: effective_reply_target.clone(),
+                                own_action: None,
+                            });
+                        }
+                    }
                 }
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_attachment_lines(
     rendered_lines: &mut Vec<RenderedChatLine>,
     attachments: &[AttachmentMeta],
     max_cols: usize,
+    font_size: (u16, u16),
     theme: &crate::theme::Theme,
     reply_target: Option<&ReplyTarget>,
     own_action: Option<OwnMsgAction>,
+    thumb_cache: &HashMap<Uuid, Vec<u8>>,
+    inline_thumb_lines: &mut HashMap<(Uuid, u16, u16), Vec<Line<'static>>>,
 ) {
     let images: Vec<&AttachmentMeta> = attachments.iter().filter(|a| a.is_image()).collect();
     let files: Vec<&AttachmentMeta> = attachments.iter().filter(|a| !a.is_image()).collect();
 
     if !images.is_empty() {
+        for vrow in build_inline_image_rows(
+            &images,
+            max_cols,
+            font_size,
+            None,
+            thumb_cache,
+            inline_thumb_lines,
+        ) {
+            let mut spans = Vec::with_capacity(vrow.spans.len() + 1);
+            spans.push(Span::raw("       "));
+            spans.extend(vrow.spans);
+            let col_hits = vrow
+                .hits
+                .into_iter()
+                .map(|(off, w, id)| ((7 + off) as u16, w as u16, ChatHit::Image(id)))
+                .collect();
+            let graphic_anchors = vrow
+                .anchors
+                .into_iter()
+                .map(|(off, cols, rows, id)| ((7 + off) as u16, cols, rows, id))
+                .collect();
+            rendered_lines.push(RenderedChatLine {
+                animation: None,
+                line: Line::from(spans),
+                hit: None,
+                col_hits,
+                graphic_anchors,
+                msg_text: None,
+                reply_target: reply_target.cloned(),
+                own_action: own_action.clone(),
+            });
+        }
+
         let total_orig: usize = images
             .iter()
             .map(|a| a.original_size.max(0) as usize)
             .sum();
-        let names: Vec<String> = images
-            .iter()
-            .enumerate()
-            .map(|(i, a)| format!("{}:{}", i + 1, a.filename))
-            .collect();
         let first_id = images.first().map(|a| ChatHit::Image(a.id));
-        let summary = format!(
-            "📷 [{} ảnh • {} gốc] {}  (click hoặc nhấn v để xem)",
-            images.len(),
-            format_bytes(total_orig),
-            names.join("  ")
-        );
+        let summary = if images.len() == 1 {
+            format!(
+                "📷 {} • {} (bấm ảnh hoặc nhấn v để xem lớn)",
+                images[0].filename,
+                format_bytes(total_orig)
+            )
+        } else {
+            format!(
+                "📷 {} ảnh • {} (bấm ảnh hoặc nhấn v để xem lớn)",
+                images.len(),
+                format_bytes(total_orig)
+            )
+        };
         for wrapped in wrap_text(&summary, max_cols) {
             rendered_lines.push(RenderedChatLine {
                 animation: None,
                 line: Line::from(vec![
                     Span::raw("       "),
-                    Span::styled(wrapped, theme.warning),
+                    Span::styled(wrapped, theme.muted),
                 ]),
                 hit: first_id,
+                col_hits: Vec::new(),
+                graphic_anchors: Vec::new(),
                 msg_text: None,
                 reply_target: reply_target.cloned(),
                 own_action: own_action.clone(),
@@ -2181,6 +2654,8 @@ fn push_attachment_lines(
                     Span::styled(wrapped, theme.accent),
                 ]),
                 hit: Some(ChatHit::File(f.id)),
+                col_hits: Vec::new(),
+                graphic_anchors: Vec::new(),
                 msg_text: None,
                 reply_target: reply_target.cloned(),
                 own_action: own_action.clone(),
@@ -2275,6 +2750,10 @@ fn render_scrolled_lines(
     screen_rows: &mut Vec<(u16, Vec<(u16, String)>)>,
     selection: Option<((u16, u16), (u16, u16))>,
     theme: &crate::theme::Theme,
+    thumb_cache: &HashMap<Uuid, Vec<u8>>,
+    image_picker: &Picker,
+    inline_image_protocols: &mut HashMap<(Uuid, u16, u16), Protocol>,
+    suppress_graphics: bool,
 ) {
     *inner_hitbox = msg_inner;
     let total_lines = rendered_lines.len();
@@ -2287,6 +2766,7 @@ fn render_scrolled_lines(
     let end_idx = (top_idx + viewport_h).min(total_lines);
     let visible = &rendered_lines[top_idx..end_idx];
     let mut visible_slice: Vec<Line<'static>> = Vec::with_capacity(viewport_h);
+    let mut visible_tiles: Vec<(Rect, Uuid)> = Vec::new();
 
     for (row_offset, item) in visible.iter().enumerate() {
         let row_y = msg_inner.y + row_offset as u16;
@@ -2300,6 +2780,33 @@ fn render_scrolled_lines(
             match hit_kind {
                 ChatHit::Image(id) => image_hitboxes.push((row_rect, id)),
                 ChatHit::File(id) => file_hitboxes.push((row_rect, id)),
+            }
+        }
+        for &(col_off, w, hit_kind) in &item.col_hits {
+            if col_off < msg_inner.width {
+                let hit_rect = Rect {
+                    x: msg_inner.x + col_off,
+                    y: row_y,
+                    width: w.min(msg_inner.width.saturating_sub(col_off)),
+                    height: 1,
+                };
+                match hit_kind {
+                    ChatHit::Image(id) => image_hitboxes.push((hit_rect, id)),
+                    ChatHit::File(id) => file_hitboxes.push((hit_rect, id)),
+                }
+            }
+        }
+        if !suppress_graphics && selection.is_none() {
+            for &(col_off, cols, rows, att_id) in &item.graphic_anchors {
+                if row_offset + (rows as usize) <= viewport_h
+                    && col_off + cols <= msg_inner.width
+                    && thumb_cache.contains_key(&att_id)
+                {
+                    visible_tiles.push((
+                        Rect::new(msg_inner.x + col_off, row_y, cols, rows),
+                        att_id,
+                    ));
+                }
             }
         }
         if let Some(txt) = &item.msg_text {
@@ -2361,6 +2868,33 @@ fn render_scrolled_lines(
                     let body = Rect::new(msg_inner.x + col as u16, msg_inner.y + row as u16, width.min(available) as u16, 1);
                     effects::paint(buf, body, effect, tick, top_idx + row);
                 }
+            }
+        }
+    }
+
+    // Render crisp ratatui-image square thumbnails AFTER taking screen_rows snapshot
+    // and painting text effects so drag-to-copy never captures terminal graphics escape codes.
+    if !visible_tiles.is_empty() && !suppress_graphics && selection.is_none() {
+        for (tile_rect, att_id) in visible_tiles {
+            let key = (att_id, tile_rect.width, tile_rect.height);
+            if !inline_image_protocols.contains_key(&key) {
+                if let Some(raw) = thumb_cache.get(&att_id) {
+                    if let Ok(sq_img) = decode_square_image(raw) {
+                        if let Ok(proto) = image_picker.new_protocol(
+                            sq_img,
+                            Rect::new(0, 0, tile_rect.width, tile_rect.height),
+                            Resize::Scale(Some(FilterType::Lanczos3)),
+                        ) {
+                            if inline_image_protocols.len() >= 96 {
+                                inline_image_protocols.clear();
+                            }
+                            inline_image_protocols.insert(key, proto);
+                        }
+                    }
+                }
+            }
+            if let Some(proto) = inline_image_protocols.get(&key) {
+                frame.render_widget(RatatuiImage::new(proto), tile_rect);
             }
         }
     }
@@ -2520,9 +3054,13 @@ fn render_scrolled_lines(
         }
     }
 
-    // Floating clickable [ ↓ Về tin mới nhất (End) ] pill when scrolled up into history
+    // Floating clickable pill when scrolled up into history
     if *scroll_from_bottom > 0 && msg_inner.width >= 30 && msg_inner.height >= 2 {
-        let pill = " ↓ Về tin mới nhất (End) ";
+        let pill = if cfg!(target_os = "macos") {
+            " ↓ Về tin mới nhất (e) "
+        } else {
+            " ↓ Về tin mới nhất (End) "
+        };
         let pill_w = str_width(pill) as u16;
         let pill_rect = Rect {
             x: msg_inner.x + msg_inner.width.saturating_sub(pill_w + 1),
@@ -2677,6 +3215,8 @@ mod tests {
             for is_me in [true, false] {
                 for content in ["Chào bạn", "👋 Chào bạn"] {
                     let mut lines = Vec::new();
+                    let empty_thumbs = HashMap::new();
+                    let mut inline_cache = HashMap::new();
                     push_chat_message(
                         &mut lines,
                         layout,
@@ -2700,7 +3240,10 @@ mod tests {
                         content,
                         &[],
                         area.width as usize,
+                        (10, 20),
                         &theme,
+                        &empty_thumbs,
+                        &mut inline_cache,
                     );
                     let item = &lines[0];
                     let (effect, col, width) = item.animation.unwrap();

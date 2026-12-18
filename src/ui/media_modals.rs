@@ -2,28 +2,30 @@ use chrono::Local;
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::Paragraph,
     Frame,
 };
 
 use crate::app::App;
-use crate::media::{format_bytes, render_preview_lines, MAX_IMAGES_PER_SEND};
+use crate::media::{decode_zoomed_image, format_bytes, MAX_IMAGES_PER_SEND};
+use crate::ui::exabind::{self, palette};
 use crate::ui::{centered_rect, render_input_line};
+use ratatui_image::{FilterType, Resize, StatefulImage};
 
 pub fn render_send_images(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = &app.theme;
     let popup = centered_rect(72, 22, area);
-    frame.render_widget(Clear, popup);
 
     let count = app.pending_images.len();
-    let block = Block::default()
-        .title(format!(
-            " Gửi Ảnh ({count}/{MAX_IMAGES_PER_SEND}) • Tối ưu xem nhanh + Lưu bản gốc 100% "
-        ))
-        .borders(Borders::ALL)
-        .border_style(theme.border);
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let inner = exabind::render_panel(
+        frame,
+        popup,
+        &format!("Gửi Ảnh ({count}/{MAX_IMAGES_PER_SEND}) • Xem nhanh + Lưu gốc 100%"),
+        palette::ORCHID,
+        true,
+        true,
+        0.1,
+    );
 
     let [top_bar, list_area, caption_area, progress_area, footer_area] = Layout::vertical([
         Constraint::Length(1),
@@ -75,6 +77,8 @@ pub fn render_send_images(frame: &mut Frame, area: Rect, app: &mut App) {
             format_bytes(total_orig),
             format_bytes(total_thumb)
         )
+    } else if cfg!(target_os = "macos") {
+        "Hoặc dán (Ctrl+V / ⌘V) đường dẫn ảnh từ Finder".to_string()
     } else {
         "Hoặc dán (Ctrl+V) đường dẫn ảnh từ Explorer".to_string()
     };
@@ -86,12 +90,14 @@ pub fn render_send_images(frame: &mut Frame, area: Rect, app: &mut App) {
     );
 
     // Queued images list (up to 9)
-    let list_block = Block::default()
-        .title(" Danh sách ảnh chờ gửi ")
-        .borders(Borders::ALL)
-        .border_style(theme.border_inactive);
-    let list_inner = list_block.inner(list_area);
-    frame.render_widget(list_block, list_area);
+    let list_inner = exabind::render_sub_box(
+        frame,
+        list_area,
+        "Danh sách ảnh chờ gửi",
+        palette::SKY,
+        false,
+        0.35,
+    );
 
     if app.pending_images.is_empty() {
         let empty = vec![
@@ -145,12 +151,14 @@ pub fn render_send_images(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 
     // Optional caption box
-    let cap_block = Block::default()
-        .title(" Chú thích / Caption (tuỳ chọn) ")
-        .borders(Borders::ALL)
-        .border_style(theme.border);
-    let cap_inner = cap_block.inner(caption_area);
-    frame.render_widget(cap_block, caption_area);
+    let cap_inner = exabind::render_sub_box(
+        frame,
+        caption_area,
+        "Chú thích / Caption (tuỳ chọn)",
+        palette::ROSE,
+        true,
+        0.6,
+    );
     frame.render_widget(
         Paragraph::new(render_input_line(
             &app.image_caption_input,
@@ -182,7 +190,7 @@ pub fn render_send_images(frame: &mut Frame, area: Rect, app: &mut App) {
             Span::styled(": chọn ảnh  ", theme.muted),
             Span::styled("↑/↓", theme.key),
             Span::styled(": chọn  ", theme.muted),
-            Span::styled("Del", theme.key),
+            Span::styled(if cfg!(target_os = "macos") { "⌫/^D" } else { "Del" }, theme.key),
             Span::styled(": bỏ ảnh  ", theme.muted),
             Span::styled("Enter", theme.key),
             Span::styled(": gửi ngay  ", theme.muted),
@@ -195,39 +203,46 @@ pub fn render_send_images(frame: &mut Frame, area: Rect, app: &mut App) {
 
 pub fn render_image_viewer(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = &app.theme;
-    // Use nearly the entire terminal window so the in-terminal preview has maximum sharpness!
+    // Maximize the viewer canvas to fill the entire terminal window for maximum sharpness
     let popup_w = area.width.saturating_sub(2).max(50);
-    let popup_h = area.height.saturating_sub(1).max(16);
+    let popup_h = area.height.max(16);
     let popup = centered_rect(popup_w, popup_h, area);
-    frame.render_widget(Clear, popup);
 
     app.hitboxes.viewer_preview_area = Rect::default();
     app.hitboxes.viewer_btn_prev = Rect::default();
     app.hitboxes.viewer_btn_next = Rect::default();
+    app.hitboxes.viewer_btn_zoom_in = Rect::default();
+    app.hitboxes.viewer_btn_zoom_out = Rect::default();
     app.hitboxes.viewer_btn_hd = Rect::default();
     app.hitboxes.viewer_btn_download = Rect::default();
 
     let total = app.viewer_items.len();
     let idx = app.viewer_index.min(total.saturating_sub(1));
+    let mode_label = app.image_protocol_label();
     let title = if total > 0 {
         format!(
-            " Xem Ảnh ({}/{}) • Click ảnh hoặc Space: Xem HD sắc nét | d: Tải bản gốc 100% ",
+            "🖼 Trình Xem Ảnh EChat ({}/{}) • {} • Zoom {}%",
             idx + 1,
-            total
+            total,
+            mode_label,
+            app.viewer_zoom_pct
         )
     } else {
-        " Xem Ảnh ".to_string()
+        "🖼 Trình Xem Ảnh EChat".to_string()
     };
 
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(theme.border);
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let inner = exabind::render_panel(
+        frame,
+        popup,
+        &title,
+        palette::ORCHID,
+        true,
+        true,
+        0.05,
+    );
 
     let [meta_area, toolbar_area, preview_area, status_area, footer_area] = Layout::vertical([
-        Constraint::Length(2),
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(6),
         Constraint::Length(1),
@@ -251,63 +266,54 @@ pub fn render_image_viewer(frame: &mut Frame, area: Rect, app: &mut App) {
         .format("%Y-%m-%d %H:%M")
         .to_string();
     let orig_size = format_bytes(item.meta.original_size.max(0) as usize);
-    let thumb_size = format_bytes(item.meta.thumb_size.max(0) as usize);
-    let saved_pct = if item.meta.original_size > 0 && item.meta.thumb_size > 0 {
-        let p = (1.0 - (item.meta.thumb_size as f64 / item.meta.original_size as f64)) * 100.0;
-        format!(" • tiết kiệm {:.0}%", p.max(0.0))
-    } else {
-        String::new()
-    };
 
-    let meta_lines = vec![
-        Line::from(vec![
-            Span::styled(" File: ", theme.muted),
-            Span::styled(item.meta.filename.clone(), theme.accent),
-            Span::styled(
-                format!(
-                    "  ({}x{} • Gốc: {orig_size})",
-                    item.meta.width, item.meta.height
-                ),
-                theme.text,
+    let meta_line = Line::from(vec![
+        Span::styled(" ", theme.muted),
+        Span::styled(item.meta.filename.clone(), theme.accent),
+        Span::styled(
+            format!(
+                "  ({}×{} • Gốc: {orig_size} • Nhóm {}/{})",
+                item.meta.width, item.meta.height, item.batch_pos, item.batch_total
             ),
-            Span::styled(format!("  • @{} ({ts})", item.sender_label), theme.muted),
-        ]),
-        Line::from(vec![
-            Span::styled(" Preview HD tối ưu: ", theme.muted),
-            Span::styled(format!("{thumb_size}{saved_pct}"), theme.success),
-            Span::styled(
-                format!("  • Nhóm {}/{} ảnh", item.batch_pos, item.batch_total),
-                theme.muted,
-            ),
-        ]),
-    ];
-    frame.render_widget(Paragraph::new(meta_lines), meta_area);
+            theme.text,
+        ),
+        Span::styled(format!("  • @{} ({ts})", item.sender_label), theme.muted),
+    ]);
+    frame.render_widget(Paragraph::new(meta_line), meta_area);
 
     // Clickable action toolbar inside viewer
-    let [btn_prev, btn_hd, btn_dl, btn_next] = Layout::horizontal([
+    let [btn_prev, btn_zout, btn_zin, btn_dl, btn_ext, btn_next] = Layout::horizontal([
         Constraint::Length(12),
-        Constraint::Min(24),
-        Constraint::Length(22),
-        Constraint::Length(12),
+        Constraint::Length(10),
+        Constraint::Length(14),
+        Constraint::Min(18),
+        Constraint::Length(17),
+        Constraint::Length(11),
     ])
     .areas(toolbar_area);
 
     app.hitboxes.viewer_btn_prev = btn_prev;
-    app.hitboxes.viewer_btn_hd = btn_hd;
+    app.hitboxes.viewer_btn_zoom_out = btn_zout;
+    app.hitboxes.viewer_btn_zoom_in = btn_zin;
     app.hitboxes.viewer_btn_download = btn_dl;
+    app.hitboxes.viewer_btn_hd = btn_ext;
     app.hitboxes.viewer_btn_next = btn_next;
 
     frame.render_widget(
-        Paragraph::new(Span::styled(" [ ← Trước ] ", theme.key)).alignment(Alignment::Left),
+        Paragraph::new(Span::styled(" [ ← Trước ]", theme.key)).alignment(Alignment::Left),
         btn_prev,
     );
     frame.render_widget(
+        Paragraph::new(Span::styled(" [ - Thu ]", theme.key)).alignment(Alignment::Center),
+        btn_zout,
+    );
+    frame.render_widget(
         Paragraph::new(Span::styled(
-            " [ Space / Click ảnh: Mở HD sắc nét ] ",
+            format!(" [ + {}% ]", app.viewer_zoom_pct),
             theme.status_input,
         ))
         .alignment(Alignment::Center),
-        btn_hd,
+        btn_zin,
     );
     frame.render_widget(
         Paragraph::new(Span::styled(" [ d: Tải gốc 100% ] ", theme.status_select))
@@ -315,38 +321,90 @@ pub fn render_image_viewer(frame: &mut Frame, area: Rect, app: &mut App) {
         btn_dl,
     );
     frame.render_widget(
-        Paragraph::new(Span::styled(" [ Sau → ] ", theme.key)).alignment(Alignment::Right),
+        Paragraph::new(Span::styled(" [ o: Mở ngoài ] ", theme.muted))
+            .alignment(Alignment::Center),
+        btn_ext,
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled("[ Sau → ] ", theme.key)).alignment(Alignment::Right),
         btn_next,
     );
 
-    // Full-area true-color terminal preview (clickable to open crisp HD in Windows Photos!)
-    let preview_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme.border_inactive);
-    let preview_inner = preview_block.inner(preview_area);
-    frame.render_widget(preview_block, preview_area);
+    // Full-area crisp in-app image viewport powered by ratatui-image
+    let preview_inner =
+        exabind::render_sub_box(frame, preview_area, "", palette::SKY, false, 0.45);
     app.hitboxes.viewer_preview_area = preview_inner;
 
-    if let Some(thumb_bytes) = app.thumb_cache.get(&item.meta.id) {
-        match render_preview_lines(thumb_bytes, preview_inner.width, preview_inner.height) {
-            Ok(lines) if !lines.is_empty() => {
-                frame.render_widget(
-                    Paragraph::new(lines).alignment(Alignment::Center),
-                    preview_inner,
-                );
+    let has_source = app.thumb_cache.contains_key(&item.meta.id)
+        || app
+            .downloaded_paths
+            .get(&item.meta.id)
+            .is_some_and(|p| p.exists());
+
+    if has_source {
+        let state_key = (
+            item.meta.id,
+            app.viewer_zoom_pct,
+            app.viewer_pan_x_pct,
+            app.viewer_pan_y_pct,
+        );
+        let needs_rebuild = app
+            .viewer_image_state
+            .as_ref()
+            .is_none_or(|(k, _)| *k != state_key);
+
+        if needs_rebuild {
+            // Prefer already-downloaded 100% original file for maximum sharpness when available
+            let downloaded_bytes = app
+                .downloaded_paths
+                .get(&item.meta.id)
+                .filter(|p| p.exists())
+                .and_then(|p| std::fs::read(p).ok());
+            let raw_bytes: Option<&[u8]> = downloaded_bytes
+                .as_deref()
+                .or_else(|| app.thumb_cache.get(&item.meta.id).map(Vec::as_slice));
+
+            if let Some(bytes) = raw_bytes {
+                if let Ok(dyn_img) = decode_zoomed_image(
+                    bytes,
+                    app.viewer_zoom_pct,
+                    app.viewer_pan_x_pct as f32 / 100.0,
+                    app.viewer_pan_y_pct as f32 / 100.0,
+                ) {
+                    let proto = app.image_picker.new_resize_protocol(dyn_img);
+                    app.viewer_image_state = Some((state_key, proto));
+                } else {
+                    app.viewer_image_state = None;
+                }
+            } else {
+                app.viewer_image_state = None;
             }
-            _ => {
-                frame.render_widget(
-                    Paragraph::new("Click đây hoặc nhấn Space để xem ảnh HD sắc nét.")
-                        .style(theme.muted)
-                        .alignment(Alignment::Center),
-                    preview_inner,
-                );
-            }
+        }
+
+        if let Some((_, ref mut state)) = app.viewer_image_state {
+            let resize = Resize::Scale(Some(FilterType::Lanczos3));
+            let fit = state.size_for(resize.clone(), preview_inner);
+            let x = preview_inner.x + preview_inner.width.saturating_sub(fit.width) / 2;
+            let y = preview_inner.y + preview_inner.height.saturating_sub(fit.height) / 2;
+            let img_rect = Rect::new(
+                x,
+                y,
+                fit.width.min(preview_inner.width),
+                fit.height.min(preview_inner.height),
+            );
+            frame.render_stateful_widget(StatefulImage::default().resize(resize), img_rect, state);
+            let _ = state.last_encoding_result();
+        } else {
+            frame.render_widget(
+                Paragraph::new("Không giải mã được bản preview ảnh.")
+                    .style(theme.muted)
+                    .alignment(Alignment::Center),
+                preview_inner,
+            );
         }
     } else {
         frame.render_widget(
-            Paragraph::new("Đang tải bản preview HD...")
+            Paragraph::new("Đang tải ảnh rõ nét...")
                 .style(theme.warning)
                 .alignment(Alignment::Center),
             preview_inner,
@@ -367,20 +425,37 @@ pub fn render_image_viewer(frame: &mut Frame, area: Rect, app: &mut App) {
                 .alignment(Alignment::Center),
             status_area,
         );
+    } else if app.viewer_zoom_pct > 100 {
+        frame.render_widget(
+            Paragraph::new("Đang phóng to: dùng ↑↓←→ để di chuyển vùng xem • 0 để về 100% • [/] đổi ảnh")
+                .style(theme.accent)
+                .alignment(Alignment::Center),
+            status_area,
+        );
     }
 
     let footer = Line::from(vec![
-        Span::styled("Space/Click ảnh", theme.key),
-        Span::styled(": mở HD rõ nét  ", theme.muted),
+        Span::styled("+/-/Cuộn/Click", theme.key),
+        Span::styled(": phóng to  ", theme.muted),
+        Span::styled("0", theme.key),
+        Span::styled(": 100%  ", theme.muted),
         Span::styled("←/→", theme.key),
-        Span::styled(": chuyển ảnh  ", theme.muted),
+        Span::styled(
+            if app.viewer_zoom_pct > 100 {
+                ": di chuyển  "
+            } else {
+                ": chuyển ảnh  "
+            },
+            theme.muted,
+        ),
         Span::styled("d/Enter", theme.key),
         Span::styled(": tải gốc  ", theme.muted),
         Span::styled("D", theme.key),
-        Span::styled(
-            format!(": tải cả {} ảnh gốc  ", item.batch_total),
-            theme.muted,
-        ),
+        Span::styled(format!(": tải {} ảnh  ", item.batch_total), theme.muted),
+        Span::styled("p", theme.key),
+        Span::styled(": đổi mode  ", theme.muted),
+        Span::styled("o", theme.key),
+        Span::styled(": mở ngoài  ", theme.muted),
         Span::styled("Esc", theme.key),
         Span::styled(": đóng", theme.muted),
     ]);

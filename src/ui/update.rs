@@ -1,25 +1,33 @@
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+    widgets::{Paragraph, Wrap},
     Frame,
 };
 
 use crate::app::{App, UpdateState};
 use crate::ui::centered_rect;
+use crate::ui::exabind::{self, palette};
 use crate::updater::CURRENT_VERSION;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let theme = &app.theme;
     let popup = centered_rect(64, 17, area);
-    frame.render_widget(Clear, popup);
 
-    let block = Block::default()
-        .title(format!(" EChat Auto-Update (v{CURRENT_VERSION}) "))
-        .borders(Borders::ALL)
-        .border_style(theme.border);
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let accent = match &app.update_state {
+        UpdateState::Error(_) => palette::CORAL,
+        UpdateState::Installed { .. } => palette::MINT,
+        _ => palette::SKY,
+    };
+    let inner = exabind::render_panel(
+        frame,
+        popup,
+        &format!("EChat Auto-Update (v{CURRENT_VERSION})"),
+        accent,
+        true,
+        true,
+        0.1,
+    );
 
     let [body_area, footer_area] =
         Layout::vertical([Constraint::Min(4), Constraint::Length(1)]).areas(inner);
@@ -184,7 +192,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 )),
                 Line::default(),
                 Line::from(Span::styled(
-                    "File echat.exe mới đã sẵn sàng thay thế bản cũ.",
+                    if cfg!(windows) {
+                        "File echat.exe mới đã sẵn sàng thay thế bản cũ."
+                    } else {
+                        "File echat mới đã sẵn sàng thay thế bản cũ."
+                    },
                     theme.text,
                 )),
                 Line::default(),

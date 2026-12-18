@@ -1,13 +1,14 @@
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::Paragraph,
     Frame,
 };
 
 use crate::app::App;
 use crate::config::ChatUiStyle;
 use crate::ui::centered_rect;
+use crate::ui::exabind::{self, palette};
 
 struct SettingRow<'a> {
     badge: &'a str,
@@ -20,17 +21,19 @@ struct SettingRow<'a> {
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = &app.theme;
     let popup = centered_rect(74.min(area.width.saturating_sub(2).max(52)), 23, area);
-    frame.render_widget(Clear, popup);
 
     app.hitboxes.settings_list_area = Rect::default();
     app.hitboxes.settings_btn_test = Rect::default();
 
-    let block = Block::default()
-        .title(" ⚙ Cài Đặt Giao Diện & Thông Báo (Settings) ")
-        .borders(Borders::ALL)
-        .border_style(theme.border);
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let inner = exabind::render_panel(
+        frame,
+        popup,
+        "⚙ Cài Đặt Giao Diện & Thông Báo (Settings)",
+        palette::AQUA,
+        true,
+        true,
+        0.15,
+    );
 
     let [list_area, test_area, info_area, footer_area] = Layout::vertical([
         Constraint::Length(14),
@@ -60,7 +63,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         SettingRow {
             badge: if s.notifications_enabled { "[✓ BẬT]" } else { "[✗ TẮT]" },
             badge_accent: s.notifications_enabled,
-            label: "Thông báo màn hình (Windows Toast)",
+            label: if cfg!(target_os = "macos") {
+                "Thông báo màn hình (macOS Notification)"
+            } else {
+                "Thông báo màn hình (Windows Toast)"
+            },
             description: "Bật / tắt toàn bộ thông báo nổi góc màn hình khi có tin nhắn mới",
             dimmed: false,
         },
@@ -79,7 +86,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             badge: if s.notify_sound { "[✓ BẬT]" } else { "[✗ TẮT]" },
             badge_accent: s.notify_sound,
             label: "Âm thanh thông báo",
-            description: "Phát âm thanh mặc định của Windows khi thông báo xuất hiện",
+            description: if cfg!(target_os = "macos") {
+                "Phát âm thanh mặc định của macOS khi thông báo xuất hiện"
+            } else {
+                "Phát âm thanh mặc định của Windows khi thông báo xuất hiện"
+            },
             dimmed: master_off,
         },
         SettingRow {
@@ -151,7 +162,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     app.hitboxes.settings_btn_test = btn_rect;
     frame.render_widget(
         Paragraph::new(Span::styled(
-            " [ t / Click: Gửi thông báo thử ra góc màn hình Windows ] ",
+            if cfg!(target_os = "macos") {
+                " [ t / Click: Gửi thông báo thử ra góc màn hình macOS ] "
+            } else {
+                " [ t / Click: Gửi thông báo thử ra góc màn hình Windows ] "
+            },
             theme.status_input,
         ))
         .alignment(Alignment::Center),
@@ -160,7 +175,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
 
     // Persistence note
     frame.render_widget(
-        Paragraph::new("Cài đặt tự động lưu vào %APPDATA%\\echat\\settings.toml")
+        Paragraph::new(if cfg!(target_os = "macos") {
+            "Cài đặt tự động lưu vào ~/Library/Application Support/echat/settings.toml"
+        } else {
+            "Cài đặt tự động lưu vào %APPDATA%\\echat\\settings.toml"
+        })
             .style(theme.muted)
             .alignment(Alignment::Center),
         info_area,
