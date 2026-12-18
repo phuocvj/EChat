@@ -1,6 +1,7 @@
 mod app;
 mod clipboard;
 mod config;
+mod effects;
 mod console;
 mod crypto;
 mod dpapi;

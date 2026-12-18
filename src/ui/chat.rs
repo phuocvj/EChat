@@ -1,3 +1,4 @@
+use crate::effects::{self, Effect};
 use chrono::{DateTime, Local, Utc};
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
@@ -15,8 +16,10 @@ use crate::models::AttachmentMeta;
 use crate::ui::render_multiline_input;
 
 const RECALLED_TEXT: &str = "🚫 Tin nhắn này đã bị thu hồi";
-const RECALL_BTN: &str = "[Thu hồi]";
-const DELETE_BTN: &str = "[Xóa]";
+const EDIT_BTN: &str = "Sửa";
+const RECALL_BTN: &str = "Thu hồi";
+const DELETE_BTN: &str = "Xóa";
+const EDITED_TAG: &str = "đã chỉnh sửa";
 
 #[derive(Clone, Copy)]
 enum ChatHit {
@@ -31,13 +34,14 @@ struct OwnMsgAction {
     target: MessageActionTarget,
     /// True on the dedicated action row directly under this own message.
     is_action_row: bool,
-    /// Column offset from `msg_inner.x` for `[Thu hồi]` (when `!is_recalled`).
+    /// Column offsets from `msg_inner.x` for compact `Sửa · Thu hồi · Xóa`.
+    edit_x: u16,
     recall_x: u16,
-    /// Column offset from `msg_inner.x` for `[Xóa]`.
     delete_x: u16,
 }
 
 struct RenderedChatLine {
+    animation: Option<(Effect, usize, usize)>, // Effect, body column, body width
     line: Line<'static>,
     hit: Option<ChatHit>,
     msg_text: Option<String>,
@@ -48,6 +52,7 @@ struct RenderedChatLine {
 impl RenderedChatLine {
     fn plain(line: Line<'static>) -> Self {
         Self {
+            animation: None,
             line,
             hit: None,
             msg_text: None,
@@ -67,6 +72,7 @@ struct ChatCacheKey {
     last_id: i64,
     read_count: usize,
     recalled_count: usize,
+    edited_sig: i64,
     peer_last_read_id: i64,
     pane_width: usize,
     ui_style: ChatUiStyle,
@@ -103,11 +109,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     app.hitboxes.chat_file_hitboxes.clear();
     app.hitboxes.chat_msg_hitboxes.clear();
     app.hitboxes.chat_msg_reply_hitboxes.clear();
+    app.hitboxes.chat_edit_hitboxes.clear();
     app.hitboxes.chat_recall_hitboxes.clear();
     app.hitboxes.chat_delete_hitboxes.clear();
     app.hovered_action_hint = None;
     app.hitboxes.chat_messages_inner = Rect::default();
     app.hitboxes.chat_jump_bottom_btn = Rect::default();
+    app.hitboxes.btn_effects = Rect::default();
     app.hitboxes.btn_paste_clipboard = Rect::default();
     app.hitboxes.btn_cancel_reply = Rect::default();
     app.chat_screen_rows.clear();
@@ -684,6 +692,13 @@ fn render_friend_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
             let (id_hi, id_lo) = friend.user_id.as_u64_pair();
             let read_count = messages.iter().filter(|m| m.read_at.is_some()).count();
             let recalled_count = messages.iter().filter(|m| m.is_recalled).count();
+            let edited_sig: i64 = messages.iter().fold(0i64, |acc, m| {
+                if let Some(et) = m.edited_at {
+                    acc.wrapping_add(et.timestamp_millis().wrapping_mul(31 ^ m.id))
+                } else {
+                    acc
+                }
+            });
             let peer_last_read_id = friend.peer_last_read_id;
             let cache_key = ChatCacheKey {
                 conv_kind: 0,
@@ -694,6 +709,7 @@ fn render_friend_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
                 last_id: messages.last().map_or(0, |m| m.id),
                 read_count,
                 recalled_count,
+                edited_sig,
                 peer_last_read_id,
                 pane_width,
                 ui_style,
@@ -790,6 +806,7 @@ fn render_friend_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
                             friend_id: Some(friend.user_id),
                             room_id: None,
                             preview: target.preview.clone(),
+                            full_content: msg.content.clone(),
                         })
                     } else {
                         None
@@ -800,6 +817,7 @@ fn render_friend_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
                         ui_style,
                         is_me,
                         msg.is_recalled,
+                        msg.edited_at.is_some(),
                         show_header,
                         divider_added,
                         sender_label,
@@ -809,6 +827,7 @@ fn render_friend_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
                         reply_quote,
                         target,
                         action_target,
+                        msg.effect,
                         &msg.content,
                         &msg.attachments,
                         pane_width,
@@ -843,6 +862,7 @@ fn render_friend_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
                 &mut app.hitboxes.chat_file_hitboxes,
                 &mut app.hitboxes.chat_msg_hitboxes,
                 &mut app.hitboxes.chat_msg_reply_hitboxes,
+                &mut app.hitboxes.chat_edit_hitboxes,
                 &mut app.hitboxes.chat_recall_hitboxes,
                 &mut app.hitboxes.chat_delete_hitboxes,
                 &mut app.hovered_action_hint,
@@ -1200,6 +1220,13 @@ fn render_room_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
         let loading_older = app.active_is_loading_older();
         let peer_last_read_id = room.peer_last_read_id;
         let recalled_count = messages.iter().filter(|m| m.is_recalled).count();
+        let edited_sig: i64 = messages.iter().fold(0i64, |acc, m| {
+            if let Some(et) = m.edited_at {
+                acc.wrapping_add(et.timestamp_millis().wrapping_mul(31 ^ m.id))
+            } else {
+                acc
+            }
+        });
         let cache_key = ChatCacheKey {
             conv_kind: 1,
             conv_id_lo: room.id as u64,
@@ -1209,6 +1236,7 @@ fn render_room_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
             last_id: messages.last().map_or(0, |m| m.id),
             read_count: 0,
             recalled_count,
+            edited_sig,
             peer_last_read_id,
             pane_width,
             ui_style,
@@ -1307,6 +1335,7 @@ fn render_room_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
                         friend_id: None,
                         room_id: Some(room.id),
                         preview: target.preview.clone(),
+                        full_content: msg.content.clone(),
                     })
                 } else {
                     None
@@ -1317,6 +1346,7 @@ fn render_room_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
                     ui_style,
                     is_me,
                     msg.is_recalled,
+                    msg.edited_at.is_some(),
                     show_header,
                     divider_added,
                     sender_label,
@@ -1326,6 +1356,7 @@ fn render_room_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
                     reply_quote,
                     target,
                     action_target,
+                    msg.effect,
                     &msg.content,
                     &msg.attachments,
                     pane_width,
@@ -1360,6 +1391,7 @@ fn render_room_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
             &mut app.hitboxes.chat_file_hitboxes,
             &mut app.hitboxes.chat_msg_hitboxes,
             &mut app.hitboxes.chat_msg_reply_hitboxes,
+            &mut app.hitboxes.chat_edit_hitboxes,
             &mut app.hitboxes.chat_recall_hitboxes,
             &mut app.hitboxes.chat_delete_hitboxes,
             &mut app.hovered_action_hint,
@@ -1389,8 +1421,12 @@ fn composer_height(app: &App, can_type: bool, total_h: u16) -> u16 {
     } else {
         1
     };
-    let reply_h: u16 = if app.replying_to.is_some() { 1 } else { 0 };
-    lines as u16 + 2 + reply_h
+    let banner_h: u16 = if app.replying_to.is_some() || app.editing_message.is_some() {
+        1
+    } else {
+        0
+    };
+    lines as u16 + 2 + banner_h
 }
 
 fn render_composer(
@@ -1403,7 +1439,43 @@ fn render_composer(
     disabled_placeholder: &str,
 ) {
     let theme = &app.theme;
-    let composer_box = if let Some(reply) = app.replying_to.clone() {
+    let composer_box = if let Some(edit) = app.editing_message.clone() {
+        let [edit_bar, box_area] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(composer_outer);
+
+        let cancel_label = " [✕ Hủy] ";
+        let cancel_w = str_width(cancel_label) as u16;
+        let left_w = edit_bar.width.saturating_sub(cancel_w);
+        let left_rect = Rect {
+            x: edit_bar.x,
+            y: edit_bar.y,
+            width: left_w,
+            height: 1,
+        };
+        let cancel_rect = Rect {
+            x: edit_bar.x + left_w,
+            y: edit_bar.y,
+            width: cancel_w.min(edit_bar.width),
+            height: 1,
+        };
+        app.hitboxes.btn_cancel_reply = cancel_rect;
+
+        let prefix = " ✎ Đang chỉnh sửa: ";
+        let preview_budget = (left_w as usize).saturating_sub(str_width(prefix) + 2);
+        let preview = truncate_str(&edit.preview, preview_budget);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(prefix, theme.warning),
+                Span::styled(preview, theme.muted),
+            ])),
+            left_rect,
+        );
+        frame.render_widget(
+            Paragraph::new(Span::styled(cancel_label, theme.error)),
+            cancel_rect,
+        );
+        box_area
+    } else if let Some(reply) = app.replying_to.clone() {
         let [reply_bar, box_area] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(composer_outer);
 
@@ -1448,6 +1520,12 @@ fn render_composer(
     let (cur_line, _) = app.composer.cursor_line_col();
     let composer_title = if is_muted {
         " 🔇 Đã bị cấm chat (Muted) ".to_string()
+    } else if app.editing_message.is_some() {
+        if enabled && total_lines > 1 {
+            format!(" ✎ Chỉnh sửa (Dòng {}/{total_lines} • Enter: lưu) ", cur_line + 1)
+        } else {
+            " ✎ Chỉnh sửa tin nhắn (Enter: lưu • Esc: hủy) ".to_string()
+        }
     } else if app.replying_to.is_some() {
         if enabled && total_lines > 1 {
             format!(" ↩ Trả lời (Dòng {}/{total_lines}) ", cur_line + 1)
@@ -1462,6 +1540,8 @@ fn render_composer(
 
     let border_style = if is_muted {
         theme.error
+    } else if app.editing_message.is_some() {
+        theme.warning
     } else if app.replying_to.is_some() {
         theme.accent
     } else if composer_focused {
@@ -1487,6 +1567,14 @@ fn render_composer(
             width: pill_w,
             height: 1,
         };
+        let available = pill_rect.x.saturating_sub(composer_box.x + 2);
+        let label = if available >= 34 {
+            if app.composer_effect == Effect::Plain { " Hiệu ứng tin nhắn " } else { app.composer_effect.label() }
+        } else { " FX " };
+        let width = str_width(label) as u16;
+        let button = Rect::new(pill_rect.x - width - 1, pill_rect.y, width, 1);
+        frame.render_widget(Paragraph::new(Span::styled(label, theme.status_input)), button);
+        app.hitboxes.btn_effects = button;
         app.hitboxes.btn_paste_clipboard = pill_rect;
         frame.render_widget(
             Paragraph::new(Span::styled(paste_pill, theme.status_select)),
@@ -1510,6 +1598,23 @@ fn render_composer(
         )),
         composer_inner,
     );
+}
+
+pub fn render_effects(frame: &mut Frame, area: Rect, app: &mut App, selected: usize) {
+    let popup = super::centered_rect(34, 8, area);
+    let panel = Block::bordered().title(" Hiệu ứng tin nhắn ").border_style(app.theme.border);
+    let inner = panel.inner(popup);
+    frame.render_widget(ratatui::widgets::Clear, popup);
+    frame.render_widget(panel, popup);
+    app.hitboxes.effect_rows.clear();
+    let start = (selected + 1).saturating_sub(inner.height as usize);
+    for (row, effect) in Effect::ALL.iter().copied().skip(start).take(inner.height as usize).enumerate() {
+        let rect = Rect::new(inner.x, inner.y + row as u16, inner.width, 1);
+        let style = if start + row == selected { app.theme.selected_row } else { app.theme.text };
+        let mark = if effect == app.composer_effect { "✓ " } else { "  " };
+        frame.render_widget(Paragraph::new(format!("{mark}{}", effect.label())).style(style), rect);
+        app.hitboxes.effect_rows.push((rect, effect));
+    }
 }
 
 fn build_reply_quote(
@@ -1567,6 +1672,7 @@ fn push_chat_message(
     ui_style: ChatUiStyle,
     is_me: bool,
     is_recalled: bool,
+    is_edited: bool,
     show_header: bool,
     just_added_divider: bool,
     sender_label: String,
@@ -1576,6 +1682,7 @@ fn push_chat_message(
     reply_quote: Option<(String, String)>,
     reply_target: ReplyTarget,
     action_target: Option<MessageActionTarget>,
+    effect: Effect,
     content: &str,
     attachments: &[AttachmentMeta],
     pane_width: usize,
@@ -1591,15 +1698,21 @@ fn push_chat_message(
     } else {
         Some(reply_target)
     };
+    let edited_style = Style::default()
+        .fg(Color::Rgb(128, 138, 156))
+        .add_modifier(Modifier::ITALIC | Modifier::DIM);
 
     match ui_style {
         ChatUiStyle::Basic => {
+            let edit_w = str_width(EDIT_BTN);
             let recall_w = str_width(RECALL_BTN);
-            let recall_x = 7u16;
+            // Compact layout: "Sửa · Thu hồi · Xóa" (sep " · " = 3 cols)
+            let edit_x = 7u16;
+            let recall_x = (7 + edit_w + 3) as u16;
             let delete_x = if is_recalled {
                 7u16
             } else {
-                (7 + recall_w + 1) as u16
+                (7 + edit_w + 3 + recall_w + 3) as u16
             };
             let make_own = |is_action_row: bool| -> Option<OwnMsgAction> {
                 action_target.as_ref().map(|t| OwnMsgAction {
@@ -1607,18 +1720,38 @@ fn push_chat_message(
                     is_recalled,
                     target: t.clone(),
                     is_action_row,
+                    edit_x,
                     recall_x,
                     delete_x,
                 })
             };
 
             if show_header {
-                let header_spans = vec![
-                    Span::styled(format!(" {time_str} "), theme.muted),
+                let left_text = format!(" {time_str} ");
+                let left_w = str_width(&left_text) + str_width(&sender_label);
+                let mut header_spans = vec![
+                    Span::styled(left_text, theme.muted),
                     Span::styled(sender_label, sender_style),
                 ];
+                if is_edited && !is_recalled {
+                    let tag_w = str_width(EDITED_TAG) + 1;
+                    let pad = pane_width.saturating_sub(left_w + tag_w).max(2);
+                    header_spans.push(Span::raw(" ".repeat(pad)));
+                    header_spans.push(Span::styled(format!("{EDITED_TAG} "), edited_style));
+                }
                 rendered_lines.push(RenderedChatLine {
+                    animation: None,
                     line: Line::from(header_spans),
+                    hit: None,
+                    msg_text: full_copy_text.clone(),
+                    reply_target: effective_reply_target.clone(),
+                    own_action: make_own(false),
+                });
+            } else if is_edited && !is_recalled {
+                rendered_lines.push(RenderedChatLine {
+                    animation: None,
+                    line: Line::from(Span::styled(format!("{EDITED_TAG} "), edited_style))
+                        .alignment(Alignment::Right),
                     hit: None,
                     msg_text: full_copy_text.clone(),
                     reply_target: effective_reply_target.clone(),
@@ -1629,6 +1762,7 @@ fn push_chat_message(
             let body_width = pane_width.saturating_sub(9).max(10);
             if is_recalled {
                 rendered_lines.push(RenderedChatLine {
+                    animation: None,
                     line: Line::from(vec![
                         Span::raw("       "),
                         Span::styled(
@@ -1645,6 +1779,7 @@ fn push_chat_message(
                 if let Some((q_sender, q_text)) = reply_quote {
                     let q_line = truncate_str(&format!("╭─ ↩ {q_sender}: {q_text}"), body_width);
                     rendered_lines.push(RenderedChatLine {
+                        animation: None,
                         line: Line::from(vec![
                             Span::raw("       "),
                             Span::styled(q_line, theme.muted),
@@ -1659,6 +1794,7 @@ fn push_chat_message(
                 if !content.is_empty() {
                     for wrapped in wrap_text(content, body_width) {
                         rendered_lines.push(RenderedChatLine {
+                            animation: (effect != Effect::Plain).then(|| (effect, 7, str_width(&wrapped))),
                             line: Line::from(vec![
                                 Span::raw("       "),
                                 Span::styled(wrapped, theme.text),
@@ -1692,6 +1828,7 @@ fn push_chat_message(
                     None => Line::default(),
                 };
                 rendered_lines.push(RenderedChatLine {
+                    animation: None,
                     line: row_line,
                     hit: None,
                     msg_text: None,
@@ -1728,6 +1865,7 @@ fn push_chat_message(
                 Style::default().fg(Color::Rgb(165, 180, 200))
             };
 
+            let mut content_rows = 0..0;
             if is_recalled {
                 let recalled_fg = Style::default()
                     .fg(Color::Rgb(155, 165, 182))
@@ -1745,9 +1883,11 @@ fn push_chat_message(
                 }
 
                 if !content.is_empty() {
+                    let start = body_items.len();
                     for wrapped in wrap_text(content, bubble_max_inner) {
                         body_items.push((wrapped, text_fg, None));
                     }
+                    content_rows = start..body_items.len();
                 }
 
                 if !attachments.is_empty() {
@@ -1806,18 +1946,23 @@ fn push_chat_message(
                     (Color::Rgb(26, 62, 108), Color::Rgb(86, 174, 255))
                 };
 
+                let edit_w = str_width(EDIT_BTN);
                 let recall_w = str_width(RECALL_BTN);
                 let delete_w = str_width(DELETE_BTN);
                 let tick_suffix_w = match bottom_tick {
                     Some((ticks, _)) => 2 + str_width(ticks) + 1,
                     None => 1,
                 };
-                let (recall_x, delete_x) = if !is_recalled {
-                    let rx = pane_width.saturating_sub(recall_w + 1 + delete_w + tick_suffix_w);
-                    (rx as u16, (rx + recall_w + 1) as u16)
+                // Compact layout: "Sửa · Thu hồi · Xóa" (3 + 3 + 7 + 3 + 3 = 19 cols)
+                let (edit_x, recall_x, delete_x) = if !is_recalled {
+                    let bar_w = edit_w + 3 + recall_w + 3 + delete_w;
+                    let ex = pane_width.saturating_sub(bar_w + tick_suffix_w);
+                    let rx = ex + edit_w + 3;
+                    let dx = rx + recall_w + 3;
+                    (ex as u16, rx as u16, dx as u16)
                 } else {
                     let dx = pane_width.saturating_sub(delete_w + tick_suffix_w);
-                    (0u16, dx as u16)
+                    (0u16, 0u16, dx as u16)
                 };
                 let make_own = |is_action_row: bool| -> Option<OwnMsgAction> {
                     action_target.as_ref().map(|t| OwnMsgAction {
@@ -1825,18 +1970,35 @@ fn push_chat_message(
                         is_recalled,
                         target: t.clone(),
                         is_action_row,
+                        edit_x,
                         recall_x,
                         delete_x,
                     })
                 };
 
                 if show_header {
-                    let hdr_spans = vec![
+                    let mut hdr_spans = vec![
                         Span::styled(sender_label, sender_style),
-                        Span::styled(format!("  {time_str} "), theme.muted),
+                        Span::styled(format!("  {time_str}"), theme.muted),
                     ];
+                    if is_edited && !is_recalled {
+                        hdr_spans.push(Span::styled(format!(" · {EDITED_TAG} "), edited_style));
+                    } else {
+                        hdr_spans.push(Span::raw(" "));
+                    }
                     rendered_lines.push(RenderedChatLine {
+                        animation: None,
                         line: Line::from(hdr_spans).alignment(Alignment::Right),
+                        hit: None,
+                        msg_text: full_copy_text.clone(),
+                        reply_target: effective_reply_target.clone(),
+                        own_action: make_own(false),
+                    });
+                } else if is_edited && !is_recalled {
+                    rendered_lines.push(RenderedChatLine {
+                        animation: None,
+                        line: Line::from(Span::styled(format!("{EDITED_TAG} "), edited_style))
+                            .alignment(Alignment::Right),
                         hit: None,
                         msg_text: full_copy_text.clone(),
                         reply_target: effective_reply_target.clone(),
@@ -1847,8 +2009,9 @@ fn push_chat_message(
                 // Total rendered width of bubble = " " + block_w + " " + "▐" + " " = block_w + 4
                 let left_pad = pane_width.saturating_sub(block_w + 4);
                 let pad_prefix = " ".repeat(left_pad);
+                let body_col = left_pad + 1; // One bubble padding cell before the text.
 
-                for (text, fg_style, hit) in body_items {
+                for (index, (text, fg_style, hit)) in body_items.into_iter().enumerate() {
                     let text_w = str_width(&text);
                     let inner_pad = block_w.saturating_sub(text_w);
                     let line = Line::from(vec![
@@ -1860,6 +2023,8 @@ fn push_chat_message(
                         Span::raw(" "),
                     ]);
                     rendered_lines.push(RenderedChatLine {
+                        animation: (effect != Effect::Plain && content_rows.contains(&index))
+                            .then_some((effect, body_col, text_w)),
                         line,
                         hit,
                         msg_text: full_copy_text.clone(),
@@ -1878,6 +2043,7 @@ fn push_chat_message(
                         None => Line::default(),
                     };
                     rendered_lines.push(RenderedChatLine {
+                        animation: None,
                         line: row_line,
                         hit: None,
                         msg_text: None,
@@ -1900,11 +2066,31 @@ fn push_chat_message(
                 };
 
                 if show_header {
+                    let mut spans = vec![
+                        Span::raw(" "),
+                        Span::styled(sender_label, sender_style),
+                        Span::styled(format!("  {time_str}"), theme.muted),
+                    ];
+                    if is_edited && !is_recalled {
+                        spans.push(Span::styled(format!(" · {EDITED_TAG}"), edited_style));
+                    }
                     rendered_lines.push(RenderedChatLine {
+                        animation: None,
+                        line: Line::from(spans),
+                        hit: None,
+                        msg_text: full_copy_text.clone(),
+                        reply_target: effective_reply_target.clone(),
+                        own_action: None,
+                    });
+                } else if is_edited && !is_recalled {
+                    let tag_w = str_width(EDITED_TAG);
+                    let right_edge = (block_w + 4).min(pane_width);
+                    let pad = right_edge.saturating_sub(tag_w).max(1);
+                    rendered_lines.push(RenderedChatLine {
+                        animation: None,
                         line: Line::from(vec![
-                            Span::raw(" "),
-                            Span::styled(sender_label, sender_style),
-                            Span::styled(format!("  {time_str}"), theme.muted),
+                            Span::raw(" ".repeat(pad)),
+                            Span::styled(EDITED_TAG, edited_style),
                         ]),
                         hit: None,
                         msg_text: full_copy_text.clone(),
@@ -1913,7 +2099,7 @@ fn push_chat_message(
                     });
                 }
 
-                for (text, fg_style, hit) in body_items {
+                for (index, (text, fg_style, hit)) in body_items.into_iter().enumerate() {
                     let text_w = str_width(&text);
                     let inner_pad = block_w.saturating_sub(text_w);
                     let line = Line::from(vec![
@@ -1924,6 +2110,7 @@ fn push_chat_message(
                         Span::styled(" ".repeat(inner_pad + 1), Style::default().bg(bubble_bg)),
                     ]);
                     rendered_lines.push(RenderedChatLine {
+                        animation: (effect != Effect::Plain && content_rows.contains(&index)).then_some((effect, 3, text_w)),
                         line,
                         hit,
                         msg_text: full_copy_text.clone(),
@@ -1966,6 +2153,7 @@ fn push_attachment_lines(
         );
         for wrapped in wrap_text(&summary, max_cols) {
             rendered_lines.push(RenderedChatLine {
+                animation: None,
                 line: Line::from(vec![
                     Span::raw("       "),
                     Span::styled(wrapped, theme.warning),
@@ -1987,6 +2175,7 @@ fn push_attachment_lines(
         );
         for wrapped in wrap_text(&line_text, max_cols) {
             rendered_lines.push(RenderedChatLine {
+                animation: None,
                 line: Line::from(vec![
                     Span::raw("       "),
                     Span::styled(wrapped, theme.accent),
@@ -2078,6 +2267,7 @@ fn render_scrolled_lines(
     file_hitboxes: &mut Vec<(Rect, uuid::Uuid)>,
     msg_hitboxes: &mut Vec<(Rect, String)>,
     reply_hitboxes: &mut Vec<(Rect, ReplyTarget)>,
+    edit_hitboxes: &mut Vec<(Rect, MessageActionTarget)>,
     recall_hitboxes: &mut Vec<(Rect, MessageActionTarget)>,
     delete_hitboxes: &mut Vec<(Rect, MessageActionTarget)>,
     hovered_action_hint: &mut Option<&'static str>,
@@ -2162,7 +2352,20 @@ fn render_scrolled_lines(
         screen_rows.push((y, row_cells));
     }
 
-    // Hover-only text action buttons (`[Thu hồi]` & `[Xóa]`) directly under hovered own message
+    if selection.is_none() {
+        let tick = effects::phase();
+        for (row, item) in visible.iter().enumerate() {
+            if let Some((effect, col, width)) = item.animation {
+                let available = (msg_inner.width as usize).saturating_sub(col);
+                if available > 0 {
+                    let body = Rect::new(msg_inner.x + col as u16, msg_inner.y + row as u16, width.min(available) as u16, 1);
+                    effects::paint(buf, body, effect, tick, top_idx + row);
+                }
+            }
+        }
+    }
+
+    // Compact hover-only text actions (`Sửa · Thu hồi · Xóa`) directly under hovered own message
     if let Some((mx, my)) = hover_pos {
         if mx >= msg_inner.x
             && mx < msg_inner.x + msg_inner.width
@@ -2187,8 +2390,12 @@ fn render_scrolled_lines(
                 {
                     let action_y = msg_inner.y + action_offset as u16;
                     let max_x = msg_inner.x + msg_inner.width;
+                    let edit_w = str_width(EDIT_BTN) as u16;
                     let recall_w = str_width(RECALL_BTN) as u16;
                     let delete_w = str_width(DELETE_BTN) as u16;
+                    let sep_style = Style::default()
+                        .fg(Color::Rgb(90, 98, 114))
+                        .add_modifier(Modifier::DIM);
 
                     let del_x = msg_inner.x + action_act.delete_x;
                     let del_rect = Rect {
@@ -2203,6 +2410,44 @@ fn render_scrolled_lines(
                         && my == del_rect.y;
 
                     if !action_act.is_recalled {
+                        let ed_x = msg_inner.x + action_act.edit_x;
+                        let ed_rect = Rect {
+                            x: ed_x,
+                            y: action_y,
+                            width: edit_w.min(max_x.saturating_sub(ed_x)),
+                            height: 1,
+                        };
+                        let over_ed = ed_rect.width > 0
+                            && mx >= ed_rect.x
+                            && mx < ed_rect.x + ed_rect.width
+                            && my == ed_rect.y;
+
+                        if ed_rect.width == edit_w {
+                            let ed_style = if over_ed {
+                                Style::default()
+                                    .fg(Color::Rgb(255, 214, 112))
+                                    .add_modifier(Modifier::UNDERLINED)
+                            } else {
+                                Style::default()
+                                    .fg(Color::Rgb(168, 178, 198))
+                                    .add_modifier(Modifier::DIM)
+                            };
+                            frame.render_widget(
+                                Paragraph::new(Span::styled(EDIT_BTN, ed_style)),
+                                ed_rect,
+                            );
+                            edit_hitboxes.push((ed_rect, action_act.target.clone()));
+                        }
+
+                        // Subtle dot separator between Sửa and Thu hồi
+                        let sep1_x = ed_x + edit_w;
+                        if sep1_x + 3 <= max_x {
+                            frame.render_widget(
+                                Paragraph::new(Span::styled(" · ", sep_style)),
+                                Rect::new(sep1_x, action_y, 3, 1),
+                            );
+                        }
+
                         let rec_x = msg_inner.x + action_act.recall_x;
                         let rec_rect = Rect {
                             x: rec_x,
@@ -2218,11 +2463,12 @@ fn render_scrolled_lines(
                         if rec_rect.width == recall_w {
                             let rec_style = if over_rec {
                                 Style::default()
-                                    .fg(Color::Black)
-                                    .bg(Color::Rgb(110, 198, 255))
-                                    .add_modifier(Modifier::BOLD)
+                                    .fg(Color::Rgb(115, 200, 255))
+                                    .add_modifier(Modifier::UNDERLINED)
                             } else {
-                                Style::default().fg(Color::Rgb(165, 178, 200))
+                                Style::default()
+                                    .fg(Color::Rgb(168, 178, 198))
+                                    .add_modifier(Modifier::DIM)
                             };
                             frame.render_widget(
                                 Paragraph::new(Span::styled(RECALL_BTN, rec_style)),
@@ -2231,25 +2477,37 @@ fn render_scrolled_lines(
                             recall_hitboxes.push((rec_rect, action_act.target.clone()));
                         }
 
-                        if over_rec {
-                            *hovered_action_hint = Some("Click [Thu hồi] để thu hồi tin nhắn");
+                        // Subtle dot separator between Thu hồi and Xóa
+                        let sep2_x = rec_x + recall_w;
+                        if sep2_x + 3 <= max_x {
+                            frame.render_widget(
+                                Paragraph::new(Span::styled(" · ", sep_style)),
+                                Rect::new(sep2_x, action_y, 3, 1),
+                            );
+                        }
+
+                        if over_ed {
+                            *hovered_action_hint = Some("Click Sửa để chỉnh sửa tin nhắn");
+                        } else if over_rec {
+                            *hovered_action_hint = Some("Click Thu hồi để thu hồi tin nhắn");
                         } else if over_del {
                             *hovered_action_hint =
-                                Some("Click [Xóa] để chọn xóa phía tôi / tất cả mọi người");
+                                Some("Click Xóa để chọn xóa phía tôi / tất cả mọi người");
                         }
                     } else if over_del {
                         *hovered_action_hint =
-                            Some("Click [Xóa] để chọn xóa phía tôi / tất cả mọi người");
+                            Some("Click Xóa để chọn xóa phía tôi / tất cả mọi người");
                     }
 
                     if del_rect.width == delete_w {
                         let del_style = if over_del {
                             Style::default()
-                                .fg(Color::White)
-                                .bg(Color::Rgb(210, 56, 66))
-                                .add_modifier(Modifier::BOLD)
+                                .fg(Color::Rgb(255, 118, 126))
+                                .add_modifier(Modifier::UNDERLINED)
                         } else {
-                            Style::default().fg(Color::Rgb(220, 118, 126))
+                            Style::default()
+                                .fg(Color::Rgb(196, 122, 128))
+                                .add_modifier(Modifier::DIM)
                         };
                         frame.render_widget(
                             Paragraph::new(Span::styled(DELETE_BTN, del_style)),
@@ -2408,7 +2666,62 @@ fn wrap_text(text: &str, max_cols: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::format_room_typing;
+    use super::*;
+    use ratatui::{buffer::Buffer, widgets::Widget};
+
+    #[test]
+    fn snow_preserves_message_text_in_both_chat_layouts() {
+        let theme = crate::theme::Theme::default();
+        let area = Rect::new(0, 0, 40, 1);
+        for layout in [ChatUiStyle::Modern, ChatUiStyle::Basic] {
+            for is_me in [true, false] {
+                for content in ["Chào bạn", "👋 Chào bạn"] {
+                    let mut lines = Vec::new();
+                    push_chat_message(
+                        &mut lines,
+                        layout,
+                        is_me,
+                        false,
+                        false,
+                        false,
+                        false,
+                        String::new(),
+                        theme.text,
+                        String::new(),
+                        None,
+                        None,
+                        ReplyTarget {
+                            message_id: 1,
+                            sender_label: String::new(),
+                            preview: content.to_owned(),
+                        },
+                        None,
+                        Effect::Snow,
+                        content,
+                        &[],
+                        area.width as usize,
+                        &theme,
+                    );
+                    let item = &lines[0];
+                    let (effect, col, width) = item.animation.unwrap();
+                    let body = Rect::new(col as u16, 0, width as u16, 1);
+                    let mut before = Buffer::empty(area);
+                    Paragraph::new(item.line.clone()).render(area, &mut before);
+                    assert_eq!(before[(body.x - 1, 0)].symbol(), " ");
+                    for tick in 0..5 {
+                        let mut after = before.clone();
+                        effects::paint(&mut after, body, effect, tick, 0);
+                        for x in body.x..body.right() {
+                            assert_eq!(after[(x, 0)].symbol(), before[(x, 0)].symbol());
+                        }
+                        if tick == 0 {
+                            assert_eq!(after[(body.x - 1, 0)].symbol(), "˙");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn room_typing_formats_up_to_three_plus_remainder() {

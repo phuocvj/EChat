@@ -197,12 +197,16 @@ pub struct DeleteFileResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomMessage {
+    #[serde(skip)]
+    pub effect: crate::effects::Effect,
     pub id: i64,
     pub room_id: i32,
     pub sender_id: Uuid,
     pub sender_username: String,
     pub content: String,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub edited_at: Option<DateTime<Utc>>,
     #[serde(default, deserialize_with = "null_to_false")]
     pub is_recalled: bool,
     #[serde(default)]
@@ -298,12 +302,16 @@ pub struct SearchUserItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
+    #[serde(skip)]
+    pub effect: crate::effects::Effect,
     pub id: i64,
     pub sender_id: Uuid,
     pub receiver_id: Uuid,
     pub content: String,
     pub created_at: DateTime<Utc>,
     pub read_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub edited_at: Option<DateTime<Utc>>,
     #[serde(default, deserialize_with = "null_to_false")]
     pub is_recalled: bool,
     #[serde(default)]
@@ -337,6 +345,14 @@ pub struct MessageActionResponse {
     pub for_everyone: bool,
     #[serde(default)]
     pub storage_objects: Vec<StorageObjectRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EditMessageResponse {
+    #[serde(default)]
+    pub ok: bool,
+    pub message_id: i64,
+    pub edited_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

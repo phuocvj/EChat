@@ -69,7 +69,7 @@ const LEFT_SECTIONS: &[HelpSection] = &[
             },
             HelpEntry {
                 keys: "Hover tin",
-                description: "Hiện [Thu hồi] / [Xóa] dưới tin của bạn",
+                description: "Hiện Sửa · Thu hồi · Xóa dưới tin bạn",
             },
             HelpEntry {
                 keys: "Alt+V/Ctrl+V",

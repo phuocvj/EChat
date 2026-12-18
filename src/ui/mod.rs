@@ -56,6 +56,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
                 Overlay::Settings => settings::render(frame, main_area, app),
                 Overlay::Confirm(action) => confirm::render(frame, main_area, action, &app.theme),
                 Overlay::DeleteMessage => delete_modal::render(frame, main_area, app),
+                Overlay::Effects(index) => chat::render_effects(frame, main_area, app, *index),
                 Overlay::Help => help::render(frame, main_area, &app.theme),
             }
         }

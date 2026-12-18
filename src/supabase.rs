@@ -11,9 +11,10 @@ use uuid::Uuid;
 use crate::crypto;
 use crate::media::{PreparedFile, PreparedImage, CHUNK_SIZE};
 use crate::models::{
-    AuthSession, DeleteFileResponse, FileDownloadInfo, FriendActionResponse, JoinRoomResponse,
-    Message, MessageActionResponse, MyFilesOverview, Overview, PrivateRoomActionResponse,
-    RoomBanItem, RoomMemberItem, RoomMessage, SearchUserItem, StorageReservation, UserIdentity,
+    AuthSession, DeleteFileResponse, EditMessageResponse, FileDownloadInfo, FriendActionResponse,
+    JoinRoomResponse, Message, MessageActionResponse, MyFilesOverview, Overview,
+    PrivateRoomActionResponse, RoomBanItem, RoomMemberItem, RoomMessage, SearchUserItem,
+    StorageReservation, UserIdentity,
 };
 
 #[derive(Debug, Clone)]
@@ -852,6 +853,25 @@ impl SupabaseClient {
             )
             .await?;
         Ok(())
+    }
+
+    pub async fn edit_message(
+        &self,
+        token: &str,
+        is_room: bool,
+        message_id: i64,
+        content: &str,
+    ) -> Result<EditMessageResponse> {
+        self.rpc(
+            "echat_edit_message",
+            json!({
+                "p_token": token,
+                "p_is_room": is_room,
+                "p_message_id": message_id,
+                "p_content": content
+            }),
+        )
+        .await
     }
 
     pub async fn recall_message(

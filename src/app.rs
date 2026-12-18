@@ -1,3 +1,4 @@
+use crate::effects::Effect;
 use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
@@ -126,6 +127,7 @@ pub enum Overlay {
     Settings,
     Confirm(ConfirmAction),
     DeleteMessage,
+    Effects(usize),
     Help,
 }
 
@@ -136,6 +138,7 @@ pub struct MessageActionTarget {
     pub friend_id: Option<Uuid>,
     pub room_id: Option<i32>,
     pub preview: String,
+    pub full_content: String,
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +179,8 @@ pub struct Hitboxes {
     pub btn_join_room: Rect,
     pub btn_pick_images: Rect,
     pub btn_pick_files: Rect,
+    pub btn_effects: Rect,
+    pub effect_rows: Vec<(Rect, Effect)>,
     pub btn_paste_clipboard: Rect,
     pub chat_messages_area: Rect,
     pub chat_messages_inner: Rect,
@@ -185,6 +190,7 @@ pub struct Hitboxes {
     pub chat_file_hitboxes: Vec<(Rect, Uuid)>,
     pub chat_msg_hitboxes: Vec<(Rect, String)>,
     pub chat_msg_reply_hitboxes: Vec<(Rect, ReplyTarget)>,
+    pub chat_edit_hitboxes: Vec<(Rect, MessageActionTarget)>,
     pub chat_recall_hitboxes: Vec<(Rect, MessageActionTarget)>,
     pub chat_delete_hitboxes: Vec<(Rect, MessageActionTarget)>,
     pub btn_cancel_reply: Rect,
@@ -302,6 +308,14 @@ pub enum BackendEvent {
         message_id: i64,
         for_everyone: bool,
         result: Result<(), String>,
+    },
+    MessageEdited {
+        is_room: bool,
+        friend_id: Option<Uuid>,
+        room_id: Option<i32>,
+        message_id: i64,
+        new_content: String,
+        result: Result<DateTime<Utc>, String>,
     },
     RoomMembersLoaded {
         room_id: i32,
@@ -422,6 +436,7 @@ pub struct App {
     pub room_members_tab: MembersTab,
     pub room_members_selected: usize,
     pub room_members_loading: bool,
+    pub composer_effect: Effect,
     pub composer: TextInput,
     pub chat_scroll_from_bottom: usize,
     pub sidebar_scroll: usize,
@@ -520,7 +535,8 @@ pub struct App {
     last_typing_key_at: Option<Instant>,
     typing_target: Option<(Option<Uuid>, Option<i32>)>,
 
-    // Recall & Delete message state + live revision tracking + hover icons
+    // Edit, Recall & Delete message state + live revision tracking + hover actions
+    pub editing_message: Option<MessageActionTarget>,
     pub delete_target: Option<MessageActionTarget>,
     pub delete_choice: usize,
     pub mouse_pos: Option<(u16, u16)>,
@@ -585,6 +601,7 @@ impl App {
             room_members_tab: MembersTab::Members,
             room_members_selected: 0,
             room_members_loading: false,
+            composer_effect: Effect::Plain,
             composer: TextInput::default(),
             chat_scroll_from_bottom: 0,
             sidebar_scroll: 0,
@@ -662,6 +679,7 @@ impl App {
             last_typing_sent: None,
             last_typing_key_at: None,
             typing_target: None,
+            editing_message: None,
             delete_target: None,
             delete_choice: 0,
             mouse_pos: None,
@@ -1650,6 +1668,9 @@ impl App {
                     if self.replying_to.as_ref().is_some_and(|r| r.message_id == message_id) {
                         self.replying_to = None;
                     }
+                    if self.editing_message.as_ref().is_some_and(|e| e.message_id == message_id) {
+                        self.cancel_edit_message();
+                    }
                     self.chat_layout_cache.invalidate();
                     if for_everyone {
                         self.set_status("✓ Đã xóa tin nhắn cho tất cả mọi người", false);
@@ -1659,6 +1680,48 @@ impl App {
                     self.trigger_poll();
                 }
                 Err(e) => self.set_status(format!("Xóa tin nhắn thất bại: {e}"), true),
+            },
+            BackendEvent::MessageEdited {
+                is_room,
+                friend_id,
+                room_id,
+                message_id,
+                new_content,
+                result,
+            } => match result {
+                Ok(edited_at) => {
+                    if is_room {
+                        if let Some(rid) = room_id {
+                            if let Some(list) = self.room_messages.get_mut(&rid) {
+                                for m in list.iter_mut() {
+                                    if m.id == message_id {
+                                        m.content = new_content.clone();
+                                        m.edited_at = Some(edited_at);
+                                    }
+                                    if m.reply_to_id == Some(message_id) {
+                                        m.reply_to_content = Some(new_content.clone());
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(fid) = friend_id {
+                        if let Some(list) = self.messages_by_friend.get_mut(&fid) {
+                            for m in list.iter_mut() {
+                                if m.id == message_id {
+                                    m.content = new_content.clone();
+                                    m.edited_at = Some(edited_at);
+                                }
+                                if m.reply_to_id == Some(message_id) {
+                                    m.reply_to_content = Some(new_content.clone());
+                                }
+                            }
+                        }
+                    }
+                    self.chat_layout_cache.invalidate();
+                    self.set_status("✓ Đã chỉnh sửa tin nhắn", false);
+                    self.trigger_poll();
+                }
+                Err(e) => self.set_status(format!("Chỉnh sửa thất bại: {e}"), true),
             },
             BackendEvent::RoomMembersLoaded { room_id, result } => {
                 if self.active_room().is_some_and(|r| r.id == room_id) {
@@ -2198,6 +2261,7 @@ impl App {
             self.room_loading_older.clear();
             self.chat_layout_cache.invalidate();
             self.replying_to = None;
+            self.editing_message = None;
             self.delete_target = None;
             self.dm_chat_revs.clear();
             self.room_chat_revs.clear();
@@ -2250,6 +2314,7 @@ impl App {
         self.room_loading_older.clear();
         self.chat_layout_cache.invalidate();
         self.replying_to = None;
+        self.editing_message = None;
         self.delete_target = None;
         self.dm_chat_revs.clear();
         self.room_chat_revs.clear();
@@ -2461,7 +2526,21 @@ impl App {
         });
     }
 
+    fn open_effects(&mut self) {
+        self.overlay = Overlay::Effects(self.composer_effect as usize);
+    }
+
+    fn select_effect(&mut self, effect: Effect) {
+        self.composer_effect = effect;
+        self.chat_focus = ChatFocus::Composer;
+        self.overlay = Overlay::None;
+    }
+
     fn handle_chat_key(&mut self, key: KeyEvent) {
+        if self.overlay == Overlay::None && key.code == KeyCode::F(4) && self.can_send_in_active_chat() {
+            self.open_effects();
+            return;
+        }
         match self.overlay.clone() {
             Overlay::Help => {
                 self.overlay = Overlay::None;
@@ -2522,6 +2601,16 @@ impl App {
             }
             Overlay::Settings => {
                 self.handle_settings_key(key);
+                return;
+            }
+            Overlay::Effects(index) => {
+                match key.code {
+                    KeyCode::Up => self.overlay = Overlay::Effects(index.saturating_sub(1)),
+                    KeyCode::Down => self.overlay = Overlay::Effects((index + 1).min(Effect::ALL.len() - 1)),
+                    KeyCode::Enter => self.select_effect(Effect::ALL[index]),
+                    KeyCode::Esc => self.overlay = Overlay::None,
+                    _ => {}
+                }
                 return;
             }
             Overlay::DeleteMessage => {
@@ -2784,6 +2873,8 @@ impl App {
             KeyCode::Esc => {
                 if self.composer.has_selection() {
                     self.composer.clear_selection();
+                } else if self.editing_message.is_some() {
+                    self.cancel_edit_message();
                 } else if self.replying_to.is_some() {
                     self.replying_to = None;
                 } else {
@@ -3069,6 +3160,10 @@ impl App {
     }
 
     fn send_composer_message(&mut self) {
+        if self.editing_message.is_some() {
+            self.submit_edit_message();
+            return;
+        }
         let content = self.composer.as_str().trim().to_string();
         if content.is_empty() {
             return;
@@ -3077,6 +3172,7 @@ impl App {
             return;
         };
 
+        let content = self.composer_effect.encode(&content);
         match self.sidebar_tab {
             SidebarTab::Friends => {
                 let Some(friend_id) = self.active_friend_id else {
@@ -3104,6 +3200,7 @@ impl App {
                 };
                 let reply_to_id = self.replying_to.take().map(|r| r.message_id);
                 self.composer.clear();
+                self.composer_effect = Effect::Plain;
                 self.typing_active = false;
                 self.typing_target = None;
                 let tx = self.tx.clone();
@@ -3142,6 +3239,7 @@ impl App {
                 let room_id = room.id;
                 let reply_to_id = self.replying_to.take().map(|r| r.message_id);
                 self.composer.clear();
+                self.composer_effect = Effect::Plain;
                 self.typing_active = false;
                 self.typing_target = None;
                 let tx = self.tx.clone();
@@ -3166,6 +3264,7 @@ impl App {
         self.chat_selection = None;
         self.chat_drag_anchor = None;
         self.replying_to = None;
+        self.cancel_edit_message();
         self.stop_typing_if_needed();
         match tab {
             SidebarTab::Friends => {
@@ -3214,6 +3313,7 @@ impl App {
             if changed {
                 self.chat_scroll_from_bottom = 0;
                 self.replying_to = None;
+                self.cancel_edit_message();
                 self.load_room_messages_for(room.id, !self.room_messages.contains_key(&room.id));
             }
         }
@@ -4568,6 +4668,7 @@ impl App {
                                 peer_pub,
                             ) {
                                 *last = crypto::decrypt_text(&key, last);
+                                Effect::unpack(last);
                             }
                         }
                     }
@@ -4584,6 +4685,7 @@ impl App {
                 if crypto::is_encrypted_payload(last) {
                     if let Some(key) = self.room_keys.get(&r.id) {
                         *last = crypto::decrypt_text(key, last);
+                        Effect::unpack(last);
                     } else {
                         *last = "🔒 Tin nhắn được mã hóa".to_string();
                     }
@@ -4672,6 +4774,7 @@ impl App {
         if crypto::is_encrypted_payload(&msg.content) {
             if let Some(k) = &key {
                 msg.content = crypto::decrypt_text(k, &msg.content);
+                msg.effect = Effect::unpack(&mut msg.content);
             } else {
                 msg.content = "🔒 [Chưa có khóa E2EE để giải mã tin nhắn này]".to_string();
             }
@@ -4680,6 +4783,7 @@ impl App {
             if crypto::is_encrypted_payload(rc) {
                 if let Some(k) = &key {
                     *rc = crypto::decrypt_text(k, rc);
+                    Effect::unpack(rc);
                 } else {
                     *rc = "🔒 [Tin nhắn mã hóa]".to_string();
                 }
@@ -4692,6 +4796,7 @@ impl App {
         if crypto::is_encrypted_payload(&msg.content) {
             if let Some(k) = &key {
                 msg.content = crypto::decrypt_text(k, &msg.content);
+                msg.effect = Effect::unpack(&mut msg.content);
             } else {
                 msg.content = "🔒 [Đang đồng bộ khóa giải mã phòng...]".to_string();
             }
@@ -4700,6 +4805,7 @@ impl App {
             if crypto::is_encrypted_payload(rc) {
                 if let Some(k) = &key {
                     *rc = crypto::decrypt_text(k, rc);
+                    Effect::unpack(rc);
                 } else {
                     *rc = "🔒 [Tin nhắn mã hóa]".to_string();
                 }
@@ -4912,6 +5018,95 @@ impl App {
         self.overlay = Overlay::DeleteMessage;
     }
 
+    pub fn start_edit_message(&mut self, target: MessageActionTarget) {
+        self.replying_to = None;
+        self.composer = TextInput::from_string(target.full_content.clone());
+        self.editing_message = Some(target);
+        self.chat_focus = ChatFocus::Composer;
+    }
+
+    pub fn cancel_edit_message(&mut self) {
+        if self.editing_message.take().is_some() {
+            self.composer.clear();
+        }
+    }
+
+    fn submit_edit_message(&mut self) {
+        let Some(target) = self.editing_message.clone() else {
+            return;
+        };
+        let new_content = self.composer.as_str().trim().to_string();
+        if new_content.is_empty() {
+            self.set_status("Nội dung chỉnh sửa không được để trống (Esc để hủy)", true);
+            return;
+        }
+        if new_content == target.full_content.trim() {
+            self.cancel_edit_message();
+            self.set_status("Không có thay đổi nào", false);
+            return;
+        }
+        let (Some(client), Some(session)) = (self.client.clone(), self.session.clone()) else {
+            return;
+        };
+
+        let encrypted = if target.is_room {
+            let Some(rid) = target.room_id else {
+                return;
+            };
+            let Some(room_key) = self.room_key_for(rid) else {
+                self.set_status("Chưa có khóa mã hóa phòng, thử lại sau 1 giây...", true);
+                return;
+            };
+            match crypto::encrypt_text(&room_key, &new_content) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.set_status(format!("Lỗi mã hóa tin nhắn: {e}"), true);
+                    return;
+                }
+            }
+        } else {
+            let Some(fid) = target.friend_id else {
+                return;
+            };
+            let Some(dm_key) = self.dm_key_for(fid) else {
+                self.set_status("Chưa có khóa E2EE để mã hóa tin nhắn", true);
+                return;
+            };
+            match crypto::encrypt_text(&dm_key, &new_content) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.set_status(format!("Lỗi mã hóa tin nhắn: {e}"), true);
+                    return;
+                }
+            }
+        };
+
+        self.editing_message = None;
+        self.composer.clear();
+        self.stop_typing_if_needed();
+
+        let tx = self.tx.clone();
+        let is_room = target.is_room;
+        let friend_id = target.friend_id;
+        let room_id = target.room_id;
+        let message_id = target.message_id;
+        tokio::spawn(async move {
+            let result = client
+                .edit_message(&session.token, is_room, message_id, &encrypted)
+                .await
+                .map(|r| r.edited_at)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendEvent::MessageEdited {
+                is_room,
+                friend_id,
+                room_id,
+                message_id,
+                new_content,
+                result,
+            });
+        });
+    }
+
     fn handle_delete_message_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
@@ -5019,6 +5214,7 @@ impl App {
             if changed {
                 self.chat_scroll_from_bottom = 0;
                 self.replying_to = None;
+                self.cancel_edit_message();
                 if room.is_joined {
                     self.load_room_messages_for(
                         room.id,
@@ -5324,6 +5520,7 @@ impl App {
             if changed {
                 self.chat_scroll_from_bottom = 0;
                 self.replying_to = None;
+                self.cancel_edit_message();
                 self.load_messages_for(fid, !self.messages_by_friend.contains_key(&fid));
             }
         }
@@ -5631,6 +5828,16 @@ impl App {
                 }
                 return;
             }
+            Overlay::Effects(_) => {
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                    if let Some((_, effect)) = self.hitboxes.effect_rows.iter().copied().find(|(r, _)| rect_contains(*r, pos)) {
+                        self.select_effect(effect);
+                    } else {
+                        self.overlay = Overlay::None;
+                    }
+                }
+                return;
+            }
             Overlay::DeleteMessage => {
                 if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
                     if rect_contains(self.hitboxes.delete_btn_for_me, pos) {
@@ -5688,12 +5895,28 @@ impl App {
                     self.chat_selection = None;
                     self.chat_drag_anchor = None;
                     self.chat_scroll_from_bottom = 0;
+                } else if rect_contains(self.hitboxes.btn_effects, pos) {
+                    self.open_effects();
                 } else if rect_contains(self.hitboxes.btn_paste_clipboard, pos) {
                     self.chat_selection = None;
                     self.chat_drag_anchor = None;
                     self.paste_from_system_clipboard();
                 } else if rect_contains(self.hitboxes.btn_cancel_reply, pos) {
-                    self.replying_to = None;
+                    if self.editing_message.is_some() {
+                        self.cancel_edit_message();
+                    } else {
+                        self.replying_to = None;
+                    }
+                } else if let Some((_, target)) = self
+                    .hitboxes
+                    .chat_edit_hitboxes
+                    .iter()
+                    .find(|(r, _)| rect_contains(*r, pos))
+                    .cloned()
+                {
+                    self.chat_selection = None;
+                    self.chat_drag_anchor = None;
+                    self.start_edit_message(target);
                 } else if let Some((_, target)) = self
                     .hitboxes
                     .chat_recall_hitboxes
@@ -5791,9 +6014,17 @@ impl App {
                             return;
                         }
                     }
-                    // Simple click without dragging: check inline Recall / Delete / Image / File hitboxes
+                    // Simple click without dragging: check inline Edit / Recall / Delete / Image / File hitboxes
                     self.chat_selection = None;
                     if let Some((_, target)) = self
+                        .hitboxes
+                        .chat_edit_hitboxes
+                        .iter()
+                        .find(|(r, _)| rect_contains(*r, pos))
+                        .cloned()
+                    {
+                        self.start_edit_message(target);
+                    } else if let Some((_, target)) = self
                         .hitboxes
                         .chat_recall_hitboxes
                         .iter()

@@ -82,6 +82,8 @@ ALTER TABLE public.messages
     ADD COLUMN IF NOT EXISTS is_recalled BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE public.messages
     ADD COLUMN IF NOT EXISTS recalled_at TIMESTAMPTZ;
+ALTER TABLE public.messages
+    ADD COLUMN IF NOT EXISTS edited_at TIMESTAMPTZ;
 
 -- Allow encrypted ciphertext payloads (E2E1:...) up to 8000 chars
 DO $$
@@ -167,6 +169,8 @@ ALTER TABLE public.room_messages
     ADD COLUMN IF NOT EXISTS is_recalled BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE public.room_messages
     ADD COLUMN IF NOT EXISTS recalled_at TIMESTAMPTZ;
+ALTER TABLE public.room_messages
+    ADD COLUMN IF NOT EXISTS edited_at TIMESTAMPTZ;
 
 DO $$
 BEGIN
@@ -1216,6 +1220,7 @@ BEGIN
                     'content', CASE WHEN COALESCE(m.is_recalled, false) THEN '' ELSE m.content END,
                     'created_at', m.created_at,
                     'read_at', m.read_at,
+                    'edited_at', m.edited_at,
                     'is_recalled', COALESCE(m.is_recalled, false),
                     'reply_to_id', m.reply_to_id,
                     'reply_to_sender_id', pm.sender_id,
@@ -1268,6 +1273,7 @@ BEGIN
                     'content', CASE WHEN COALESCE(m.is_recalled, false) THEN '' ELSE m.content END,
                     'created_at', m.created_at,
                     'read_at', m.read_at,
+                    'edited_at', m.edited_at,
                     'is_recalled', COALESCE(m.is_recalled, false),
                     'reply_to_id', m.reply_to_id,
                     'reply_to_sender_id', pm.sender_id,
@@ -1320,6 +1326,7 @@ BEGIN
                     'content', CASE WHEN COALESCE(m.is_recalled, false) THEN '' ELSE m.content END,
                     'created_at', m.created_at,
                     'read_at', m.read_at,
+                    'edited_at', m.edited_at,
                     'is_recalled', COALESCE(m.is_recalled, false),
                     'reply_to_id', m.reply_to_id,
                     'reply_to_sender_id', pm.sender_id,
@@ -1665,6 +1672,7 @@ BEGIN
                     'sender_username', u.username,
                     'content', CASE WHEN COALESCE(m.is_recalled, false) THEN '' ELSE m.content END,
                     'created_at', m.created_at,
+                    'edited_at', m.edited_at,
                     'is_recalled', COALESCE(m.is_recalled, false),
                     'reply_to_id', m.reply_to_id,
                     'reply_to_sender_id', pm.sender_id,
@@ -1721,6 +1729,7 @@ BEGIN
                     'sender_username', u.username,
                     'content', CASE WHEN COALESCE(m.is_recalled, false) THEN '' ELSE m.content END,
                     'created_at', m.created_at,
+                    'edited_at', m.edited_at,
                     'is_recalled', COALESCE(m.is_recalled, false),
                     'reply_to_id', m.reply_to_id,
                     'reply_to_sender_id', pm.sender_id,
@@ -1776,6 +1785,7 @@ BEGIN
                     'sender_username', u.username,
                     'content', CASE WHEN COALESCE(m.is_recalled, false) THEN '' ELSE m.content END,
                     'created_at', m.created_at,
+                    'edited_at', m.edited_at,
                     'is_recalled', COALESCE(m.is_recalled, false),
                     'reply_to_id', m.reply_to_id,
                     'reply_to_sender_id', pm.sender_id,
@@ -3329,6 +3339,118 @@ BEGIN
 END;
 $$;
 
+-- 4.38 Edit Own Message (DM or Room) -> updates content & sets edited_at, bumps rev for live sync
+CREATE OR REPLACE FUNCTION public.echat_edit_message(
+    p_token TEXT,
+    p_is_room BOOLEAN,
+    p_message_id BIGINT,
+    p_content TEXT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+    v_uid         UUID;
+    v_sender_id   UUID;
+    v_receiver_id UUID;
+    v_room_id     INT;
+    v_recalled    BOOLEAN;
+    v_has_att     BOOLEAN := false;
+    v_clean       TEXT := COALESCE(p_content, '');
+    v_edited_at   TIMESTAMPTZ;
+    v_conv_key    TEXT;
+BEGIN
+    v_uid := public._echat_resolve_session(p_token);
+
+    PERFORM public._echat_consume_rate_limit(
+        'edit_msg:' || v_uid::text,
+        30,
+        60,
+        'Bạn chỉnh sửa tin nhắn quá nhanh'
+    );
+
+    IF char_length(v_clean) > 8000 THEN
+        RAISE EXCEPTION 'Nội dung tin nhắn quá dài';
+    END IF;
+
+    IF COALESCE(p_is_room, false) THEN
+        SELECT m.sender_id, m.room_id, COALESCE(m.is_recalled, false)
+        INTO v_sender_id, v_room_id, v_recalled
+        FROM public.room_messages m
+        WHERE m.id = p_message_id
+        FOR UPDATE;
+
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Không tìm thấy tin nhắn';
+        END IF;
+        IF v_sender_id <> v_uid THEN
+            RAISE EXCEPTION 'Bạn chỉ có thể chỉnh sửa tin nhắn của chính mình';
+        END IF;
+        IF v_recalled THEN
+            RAISE EXCEPTION 'Không thể chỉnh sửa tin nhắn đã bị thu hồi';
+        END IF;
+
+        SELECT EXISTS (
+            SELECT 1 FROM public.chat_attachments WHERE room_message_id = p_message_id
+        ) INTO v_has_att;
+
+        IF char_length(trim(v_clean)) = 0 AND NOT v_has_att THEN
+            RAISE EXCEPTION 'Nội dung tin nhắn không được để trống';
+        END IF;
+
+        UPDATE public.room_messages
+        SET content = v_clean,
+            edited_at = now()
+        WHERE id = p_message_id
+        RETURNING edited_at INTO v_edited_at;
+
+        v_conv_key := 'room:' || v_room_id::text;
+    ELSE
+        SELECT m.sender_id, m.receiver_id, COALESCE(m.is_recalled, false)
+        INTO v_sender_id, v_receiver_id, v_recalled
+        FROM public.messages m
+        WHERE m.id = p_message_id
+        FOR UPDATE;
+
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Không tìm thấy tin nhắn';
+        END IF;
+        IF v_sender_id <> v_uid THEN
+            RAISE EXCEPTION 'Bạn chỉ có thể chỉnh sửa tin nhắn của chính mình';
+        END IF;
+        IF v_recalled THEN
+            RAISE EXCEPTION 'Không thể chỉnh sửa tin nhắn đã bị thu hồi';
+        END IF;
+
+        SELECT EXISTS (
+            SELECT 1 FROM public.chat_attachments WHERE dm_message_id = p_message_id
+        ) INTO v_has_att;
+
+        IF char_length(trim(v_clean)) = 0 AND NOT v_has_att THEN
+            RAISE EXCEPTION 'Nội dung tin nhắn không được để trống';
+        END IF;
+
+        UPDATE public.messages
+        SET content = v_clean,
+            edited_at = now()
+        WHERE id = p_message_id
+        RETURNING edited_at INTO v_edited_at;
+
+        v_conv_key := 'dm:' || LEAST(v_sender_id, v_receiver_id)::text || ':' || GREATEST(v_sender_id, v_receiver_id)::text;
+    END IF;
+
+    PERFORM public._echat_bump_conv_rev(v_conv_key);
+
+    RETURN jsonb_build_object(
+        'ok', true,
+        'message_id', p_message_id,
+        'edited_at', v_edited_at
+    );
+END;
+$$;
+
 -- ----------------------------------------------------------------------------
 -- 5. Grant RPC Execute Permissions to Supabase API Roles
 -- ----------------------------------------------------------------------------
@@ -3374,3 +3496,4 @@ GRANT EXECUTE ON FUNCTION public.echat_delete_my_file(TEXT, UUID)               
 GRANT EXECUTE ON FUNCTION public.echat_set_typing(TEXT, UUID, INT, BOOLEAN)        TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.echat_recall_message(TEXT, BOOLEAN, BIGINT)       TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.echat_delete_message(TEXT, BOOLEAN, BIGINT, BOOLEAN) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.echat_edit_message(TEXT, BOOLEAN, BIGINT, TEXT)      TO anon, authenticated;

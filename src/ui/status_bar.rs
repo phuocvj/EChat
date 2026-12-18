@@ -34,6 +34,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 "Tab: field  F2: Login/Register  Enter: submit  F1: server  F3: update",
             ),
             Screen::Chat => match &app.overlay {
+                Overlay::Effects(_) => ("HIỆU ỨNG", theme.status_select, "↑/↓: chọn   Enter/Click: áp dụng   Esc: đóng"),
                 Overlay::Help => ("HELP", theme.status_help, "any key or click: close"),
                 Overlay::Confirm(_) => (
                     "CONFIRM",
