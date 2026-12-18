@@ -1,0 +1,40 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Built binaries & release outputs (may contain embedded server config)
+/dist/
+*.exe
+*.old
+*.new
+*.zip
+
+# Local server / build / session / user config (NEVER commit!)
+echat.build.toml
+echat.toml
+*.local.toml
+config.toml
+session.toml
+settings.toml
+
+# Environment & secret files
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.pfx
+*.p12
+*.secret
+secrets.*
+
+# Logs & local caches
+*.log
+downloads/
+
+# IDE & OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

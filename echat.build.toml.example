@@ -1,0 +1,11 @@
+# Optional build-time configuration embedded into `echat.exe` by `build.rs`.
+# Copy this file to `echat.build.toml` (which is gitignored) before running `build.ps1`
+# if you want to distribute a pre-configured single-file `echat.exe`.
+#
+# Leave empty or skip this file to prompt users for Supabase URL & Anon Key on first launch.
+
+supabase_url = "https://YOUR-PROJECT-ID.supabase.co"
+supabase_anon_key = "YOUR-SUPABASE-ANON-PUBLIC-KEY"
+github_repo = "YOUR-GITHUB-USER/YOUR-RELEASES-REPO"
+# Optional custom KDF domain string for room encryption (keep constant once deployed!)
+room_kdf_domain = "echat-e2ee-v1-room-domain::v1"

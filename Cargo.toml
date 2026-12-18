@@ -1,0 +1,45 @@
+[package]
+name = "echat"
+version = "0.10.2"
+edition = "2021"
+description = "A tuigram-inspired TUI chat application powered by Supabase"
+
+[package.metadata.echat]
+# For public repos, keep these empty and copy `echat.build.toml.example` -> `echat.build.toml` (gitignored)
+# or pass ECHAT_BUILD_SUPABASE_URL / ECHAT_BUILD_SUPABASE_ANON_KEY / ECHAT_BUILD_GITHUB_REPO env vars.
+supabase_url = ""
+supabase_anon_key = ""
+github_repo = ""
+
+[dependencies]
+aes-gcm = "0.10"
+anyhow = "1.0"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.28"
+dirs = "5.0"
+hmac = "0.12"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+rand = "0.8"
+ratatui = "0.29"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time"] }
+toml = "0.8"
+unicode-width = "0.2"
+uuid = { version = "1.12", features = ["serde"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_Console", "Win32_Foundation"] }
+
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,6 @@
+# EChat Supabase Configuration
+# Copy this file to `echat.toml` next to `echat.exe` (or configure directly inside the app).
+# You can find both values in Supabase Dashboard -> Project Settings -> API.
+
+supabase_url = "https://YOUR-PROJECT-ID.supabase.co"
+supabase_anon_key = "YOUR-SUPABASE-ANON-PUBLIC-KEY"
