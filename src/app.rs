@@ -4226,6 +4226,9 @@ impl App {
 
     pub fn set_window_focused(&mut self, focused: bool) {
         self.window_focused = focused;
+        if focused {
+            notify::capture_host_window();
+        }
     }
 
     pub fn normalized_chat_selection(&self) -> Option<((u16, u16), (u16, u16))> {
@@ -4715,10 +4718,10 @@ impl App {
         let now = chrono::Local::now().format("%H:%M:%S");
         self.notifier.send(
             "EChat • Thông báo thử nghiệm",
-            format!("Thông báo desktop hoạt động tốt! ({now})"),
+            format!("Thông báo Tauri Toast hoạt động tốt! Bấm vào để mở EChat ({now})"),
             self.settings.notify_sound,
         );
-        self.set_status("✓ Đã gửi thông báo thử ra góc màn hình Windows!", false);
+        self.set_status("✓ Đã gửi thông báo Tauri Toast ra góc màn hình Windows!", false);
     }
 
     pub fn select_next_room(&mut self) {
