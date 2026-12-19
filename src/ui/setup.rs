@@ -1,26 +1,35 @@
 use ratatui::{
     layout::{Alignment, Rect},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Block, Borders, Paragraph},
     Frame,
 };
 
 use crate::app::{App, SetupField};
-use crate::ui::exabind::{self, palette};
 use crate::ui::{centered_rect, render_input_line};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = &app.theme;
     let popup = centered_rect(68, 17, area);
-    let inner = exabind::render_panel(
-        frame,
-        popup,
-        "EChat • Supabase Server Setup",
-        palette::AQUA,
-        true,
-        true,
-        0.0,
-    );
+
+    let title = Line::from(Span::styled(" EChat • Supabase Server Setup ", theme.title)).centered();
+    let instructions = Line::from(vec![
+        Span::styled(" Switch ", theme.text),
+        Span::styled("<Tab>", theme.key),
+        Span::styled(" Connect ", theme.text),
+        Span::styled("<Enter>", theme.key),
+        Span::styled(" Cancel ", theme.text),
+        Span::styled("<Esc> ", theme.key),
+    ])
+    .centered();
+
+    let outer = Block::default()
+        .title(title)
+        .title_bottom(instructions)
+        .borders(Borders::ALL)
+        .border_style(theme.border);
+    let inner = outer.inner(popup);
+    frame.render_widget(outer, popup);
 
     let x = inner.x + 2;
     let w = inner.width.saturating_sub(4);
@@ -34,7 +43,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         ]),
         Line::from(vec![
             Span::styled("Make sure ", theme.muted),
-            Span::styled("supabase/schema.sql", theme.key),
+            Span::styled("supabase/schema.sql", theme.warning),
             Span::styled(" has been run once in SQL Editor.", theme.muted),
         ]),
     ]);
@@ -57,14 +66,19 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     app.hitboxes.setup_url_field = url_rect;
     let url_focused = app.setup_field == SetupField::Url;
-    let url_inner = exabind::render_sub_box(
-        frame,
-        url_rect,
-        "Supabase Project URL",
-        palette::SKY,
-        url_focused,
-        0.2,
-    );
+    let url_block = Block::default()
+        .title(Span::styled(
+            " Supabase Project URL ",
+            if url_focused { theme.title } else { theme.muted },
+        ))
+        .borders(Borders::ALL)
+        .border_style(if url_focused {
+            theme.border
+        } else {
+            theme.border_inactive
+        });
+    let url_inner = url_block.inner(url_rect);
+    frame.render_widget(url_block, url_rect);
     frame.render_widget(
         Paragraph::new(render_input_line(
             &app.setup_url,
@@ -86,14 +100,19 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     app.hitboxes.setup_key_field = key_rect;
     let key_focused = app.setup_field == SetupField::AnonKey;
-    let key_inner = exabind::render_sub_box(
-        frame,
-        key_rect,
-        "Supabase Anon Public Key",
-        palette::MINT,
-        key_focused,
-        0.5,
-    );
+    let key_block = Block::default()
+        .title(Span::styled(
+            " Supabase Anon Public Key ",
+            if key_focused { theme.title } else { theme.muted },
+        ))
+        .borders(Borders::ALL)
+        .border_style(if key_focused {
+            theme.border
+        } else {
+            theme.border_inactive
+        });
+    let key_inner = key_block.inner(key_rect);
+    frame.render_widget(key_block, key_rect);
     frame.render_widget(
         Paragraph::new(render_input_line(
             &app.setup_key,

@@ -1,27 +1,24 @@
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Block, Borders, Clear, Paragraph},
     Frame,
 };
 
 use crate::app::App;
 use crate::models::UserRelation;
-use crate::ui::exabind::{self, palette};
 use crate::ui::{centered_rect, render_input_line};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = &app.theme;
     let popup = centered_rect(62, 19, area);
-    let inner = exabind::render_panel(
-        frame,
-        popup,
-        "Search Users & Add Friends",
-        palette::PEACH,
-        true,
-        true,
-        0.1,
-    );
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(Line::from(Span::styled(" Search Users & Add Friends ", theme.title)).centered())
+        .borders(Borders::ALL)
+        .border_style(theme.border);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
 
     let [input_area, sep_area, list_area, footer_area] = Layout::vertical([
         Constraint::Length(3),
@@ -31,14 +28,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     ])
     .areas(inner);
 
-    let input_inner = exabind::render_sub_box(
-        frame,
-        input_area,
-        "Username filter (leave empty to browse all)",
-        palette::SKY,
-        true,
-        0.4,
-    );
+    let input_block = Block::default()
+        .title(Span::styled(" Username filter (leave empty to browse all) ", theme.title))
+        .borders(Borders::ALL)
+        .border_style(theme.border);
+    let input_inner = input_block.inner(input_area);
+    frame.render_widget(input_block, input_area);
     frame.render_widget(
         Paragraph::new(render_input_line(
             &app.search_input,

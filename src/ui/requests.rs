@@ -2,26 +2,23 @@ use chrono::Local;
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Block, Borders, Clear, Paragraph},
     Frame,
 };
 
 use crate::app::{App, RequestsTab};
 use crate::ui::centered_rect;
-use crate::ui::exabind::{self, palette};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = &app.theme;
     let popup = centered_rect(58, 16, area);
-    let inner = exabind::render_panel(
-        frame,
-        popup,
-        "Friend Requests",
-        palette::ROSE,
-        true,
-        true,
-        0.2,
-    );
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(Line::from(Span::styled(" Friend Requests ", theme.title)).centered())
+        .borders(Borders::ALL)
+        .border_style(theme.border);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
 
     let [tabs_area, sep_area, list_area, footer_area] = Layout::vertical([
         Constraint::Length(1),

@@ -2,7 +2,6 @@ pub mod auth;
 pub mod chat;
 pub mod confirm;
 pub mod delete_modal;
-pub mod exabind;
 pub mod file_modals;
 pub mod help;
 pub mod media_modals;
@@ -28,7 +27,6 @@ use crate::theme::Theme;
 
 pub fn render(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
-    exabind::paint_canvas(frame, area);
     let [main_area, status_area] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
 

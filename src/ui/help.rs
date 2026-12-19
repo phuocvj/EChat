@@ -1,13 +1,12 @@
 use ratatui::{
-    layout::{Alignment, Constraint, Layout, Rect},
+    layout::{Constraint, Layout, Rect},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Block, Borders, Clear, Paragraph},
     Frame,
 };
 
 use crate::theme::Theme;
 use crate::ui::centered_rect;
-use crate::ui::exabind::{self, palette};
 
 struct HelpEntry {
     keys: &'static str,
@@ -295,55 +294,49 @@ pub fn render(frame: &mut Frame, area: Rect, theme: &Theme) {
     let popup_w = 94u16.min(area.width.saturating_sub(2).max(60));
     let popup_h = 25u16.min(area.height.saturating_sub(1).max(16));
     let popup = centered_rect(popup_w, popup_h, area);
-    let inner = exabind::render_panel(
-        frame,
-        popup,
-        "📋 Bảng Chức Năng & Phím Tắt EChat",
-        palette::MINT,
-        true,
-        true,
-        0.0,
-    );
+    frame.render_widget(Clear, popup);
 
-    let [grid_area, footer_area] =
-        Layout::vertical([Constraint::Min(8), Constraint::Length(1)]).areas(inner);
+    let bottom = Line::from(vec![
+        Span::styled(" Đóng ", theme.text),
+        Span::styled("<Phím bất kỳ / Click> ", theme.key),
+    ])
+    .centered();
+    let block = Block::default()
+        .title(Line::from(Span::styled(" Bảng Chức Năng & Phím Tắt EChat ", theme.title)).centered())
+        .title_bottom(bottom)
+        .borders(Borders::ALL)
+        .border_style(theme.border);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
     let [left_col, _gap, right_col] = Layout::horizontal([
         Constraint::Percentage(50),
         Constraint::Length(1),
         Constraint::Percentage(50),
     ])
-    .areas(grid_area);
+    .areas(inner);
 
-    // 2×2 exabind bento category cards inside the Help overlay
     let [l_top, l_bot] =
         Layout::vertical([Constraint::Length(7), Constraint::Min(6)]).areas(left_col);
     let [r_top, r_bot] =
         Layout::vertical([Constraint::Length(8), Constraint::Min(6)]).areas(right_col);
 
-    if let Some(sec) = LEFT_SECTIONS.first() {
-        let card_in = exabind::render_sub_box(frame, l_top, sec.title, palette::MINT, true, 0.1);
-        frame.render_widget(Paragraph::new(build_entries(sec.entries, theme)), card_in);
+    for (sec, rect) in [
+        (LEFT_SECTIONS.first(), l_top),
+        (LEFT_SECTIONS.get(1), l_bot),
+        (RIGHT_SECTIONS.first(), r_top),
+        (RIGHT_SECTIONS.get(1), r_bot),
+    ] {
+        if let Some(sec) = sec {
+            let card = Block::default()
+                .title(Span::styled(format!(" {} ", sec.title), theme.title))
+                .borders(Borders::ALL)
+                .border_style(theme.border_inactive);
+            let card_in = card.inner(rect);
+            frame.render_widget(card, rect);
+            frame.render_widget(Paragraph::new(build_entries(sec.entries, theme)), card_in);
+        }
     }
-    if let Some(sec) = LEFT_SECTIONS.get(1) {
-        let card_in = exabind::render_sub_box(frame, l_bot, sec.title, palette::ROSE, true, 0.35);
-        frame.render_widget(Paragraph::new(build_entries(sec.entries, theme)), card_in);
-    }
-    if let Some(sec) = RIGHT_SECTIONS.first() {
-        let card_in = exabind::render_sub_box(frame, r_top, sec.title, palette::SKY, true, 0.6);
-        frame.render_widget(Paragraph::new(build_entries(sec.entries, theme)), card_in);
-    }
-    if let Some(sec) = RIGHT_SECTIONS.get(1) {
-        let card_in =
-            exabind::render_sub_box(frame, r_bot, sec.title, palette::LAVENDER, true, 0.85);
-        frame.render_widget(Paragraph::new(build_entries(sec.entries, theme)), card_in);
-    }
-
-    frame.render_widget(
-        Paragraph::new("Nhấn phím bất kỳ hoặc click chuột để đóng")
-            .style(theme.muted)
-            .alignment(Alignment::Center),
-        footer_area,
-    );
 }
 
 fn build_entries(entries: &[HelpEntry], theme: &Theme) -> Vec<Line<'static>> {

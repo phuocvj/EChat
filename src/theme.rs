@@ -1,6 +1,7 @@
 use ratatui::style::{Color, Modifier, Style};
 
-/// Visual palette modeled after `junkdog/exabind` (deep obsidian + Catppuccin neon-pastel cards).
+/// Pure classic Ratatui color palette (transparent terminal background, crisp white borders,
+/// bright blue `<Key>` accents, and yellow highlights).
 #[derive(Debug, Clone)]
 pub struct Colors {
     pub text: Color,
@@ -12,22 +13,26 @@ pub struct Colors {
     pub warning: Color,
     pub help: Color,
     pub black: Color,
+    pub border: Color,
+    pub border_inactive: Color,
     pub surface_selected: Color,
 }
 
 impl Default for Colors {
     fn default() -> Self {
         Self {
-            text: Color::Rgb(226, 232, 244),
-            muted: Color::Rgb(126, 138, 164),
-            accent: Color::Rgb(103, 212, 245), // Plasma Sky Cyan
-            highlight: Color::Rgb(251, 186, 116), // Peach Amber
-            success: Color::Rgb(134, 239, 172), // KWin Mint Green
-            error: Color::Rgb(248, 113, 113), // Session Coral Red
-            warning: Color::Rgb(251, 186, 116), // Peach Amber
-            help: Color::Rgb(232, 121, 249), // Media Orchid Magenta
-            black: Color::Rgb(14, 17, 26), // Deep Ink
-            surface_selected: Color::Rgb(42, 51, 74),
+            text: Color::White,
+            muted: Color::Gray,
+            accent: Color::LightBlue,
+            highlight: Color::Yellow,
+            success: Color::Green,
+            error: Color::Red,
+            warning: Color::Yellow,
+            help: Color::Magenta,
+            black: Color::Black,
+            border: Color::White,
+            border_inactive: Color::DarkGray,
+            surface_selected: Color::DarkGray,
         }
     }
 }
@@ -36,10 +41,13 @@ impl Default for Colors {
 pub struct Theme {
     pub text: Style,
     pub muted: Style,
+    pub title: Style,
     pub accent: Style,
     pub success: Style,
     pub error: Style,
     pub warning: Style,
+    pub border: Style,
+    pub border_inactive: Style,
     pub status_normal: Style,
     pub status_input: Style,
     pub status_select: Style,
@@ -57,10 +65,13 @@ impl Default for Theme {
         Self {
             text: Style::default().fg(c.text),
             muted: Style::default().fg(c.muted),
+            title: Style::default().fg(c.text).add_modifier(Modifier::BOLD),
             accent: Style::default().fg(c.accent).add_modifier(Modifier::BOLD),
             success: Style::default().fg(c.success).add_modifier(Modifier::BOLD),
             error: Style::default().fg(c.error).add_modifier(Modifier::BOLD),
             warning: Style::default().fg(c.warning).add_modifier(Modifier::BOLD),
+            border: Style::default().fg(c.border),
+            border_inactive: Style::default().fg(c.border_inactive),
             status_normal: Style::default()
                 .fg(c.black)
                 .bg(c.accent)
@@ -81,13 +92,13 @@ impl Default for Theme {
                 .fg(c.text)
                 .bg(c.surface_selected)
                 .add_modifier(Modifier::BOLD),
-            key: Style::default().fg(c.highlight).add_modifier(Modifier::BOLD),
+            key: Style::default().fg(c.accent).add_modifier(Modifier::BOLD),
             badge_unread: Style::default()
                 .fg(c.black)
-                .bg(Color::Rgb(244, 143, 177))
+                .bg(c.highlight)
                 .add_modifier(Modifier::BOLD),
             self_sender: Style::default().fg(c.accent).add_modifier(Modifier::BOLD),
-            peer_sender: Style::default().fg(c.success).add_modifier(Modifier::BOLD),
+            peer_sender: Style::default().fg(c.highlight).add_modifier(Modifier::BOLD),
         }
     }
 }

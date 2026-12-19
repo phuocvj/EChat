@@ -2,14 +2,13 @@ use chrono::Local;
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Block, Borders, Clear, Paragraph},
     Frame,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::App;
 use crate::media::{file_type_badge, format_bytes, MAX_FILES_PER_SEND};
-use crate::ui::exabind::{self, palette};
 use crate::ui::{centered_rect, render_input_line};
 
 pub fn render_send_files(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -19,15 +18,19 @@ pub fn render_send_files(frame: &mut Frame, area: Rect, app: &mut App) {
     app.hitboxes.btn_pick_files = Rect::default();
 
     let count = app.pending_files.len();
-    let inner = exabind::render_panel(
-        frame,
-        popup,
-        &format!("Gửi File Tài Liệu ({count}/{MAX_FILES_PER_SEND}) • Word, Excel, PPT, PDF, ZIP..."),
-        palette::AQUA,
-        true,
-        true,
-        0.1,
-    );
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(
+            Line::from(Span::styled(
+                format!(" Gửi File Tài Liệu ({count}/{MAX_FILES_PER_SEND}) • Word, Excel, PPT, PDF, ZIP... "),
+                theme.title,
+            ))
+            .centered(),
+        )
+        .borders(Borders::ALL)
+        .border_style(theme.border);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
 
     let [top_bar, quota_bar_area, list_area, caption_area, progress_area, footer_area] =
         Layout::vertical([
@@ -113,14 +116,12 @@ pub fn render_send_files(frame: &mut Frame, area: Rect, app: &mut App) {
     );
 
     // Queued files list (up to 5)
-    let list_inner = exabind::render_sub_box(
-        frame,
-        list_area,
-        "Danh sách file chờ gửi",
-        palette::SKY,
-        false,
-        0.35,
-    );
+    let list_block = Block::default()
+        .title(Span::styled(" Danh sách file chờ gửi ", theme.muted))
+        .borders(Borders::ALL)
+        .border_style(theme.border_inactive);
+    let list_inner = list_block.inner(list_area);
+    frame.render_widget(list_block, list_area);
 
     if app.pending_files.is_empty() {
         let empty = vec![
@@ -175,14 +176,12 @@ pub fn render_send_files(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 
     // Optional caption box
-    let cap_inner = exabind::render_sub_box(
-        frame,
-        caption_area,
-        "Lời nhắn kèm file (tuỳ chọn)",
-        palette::ROSE,
-        true,
-        0.65,
-    );
+    let cap_block = Block::default()
+        .title(Span::styled(" Lời nhắn kèm file (tuỳ chọn) ", theme.title))
+        .borders(Borders::ALL)
+        .border_style(theme.border);
+    let cap_inner = cap_block.inner(caption_area);
+    frame.render_widget(cap_block, caption_area);
     frame.render_widget(
         Paragraph::new(render_input_line(
             &app.file_caption_input,
@@ -237,15 +236,19 @@ pub fn render_my_files(frame: &mut Frame, area: Rect, app: &mut App) {
     app.hitboxes.my_files_btn_delete = Rect::default();
     app.hitboxes.my_files_btn_refresh = Rect::default();
 
-    let inner = exabind::render_panel(
-        frame,
-        popup,
-        "Quản Lý File Đã Tải Lên & Bộ Nhớ Cá Nhân (100 MB)",
-        palette::AQUA,
-        true,
-        true,
-        0.15,
-    );
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(
+            Line::from(Span::styled(
+                " Quản Lý File Đã Tải Lên & Bộ Nhớ Cá Nhân (100 MB) ",
+                theme.title,
+            ))
+            .centered(),
+        )
+        .borders(Borders::ALL)
+        .border_style(theme.border);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
 
     let [quota_area, toolbar_area, list_area, footer_area] = Layout::vertical([
         Constraint::Length(2),
@@ -347,14 +350,12 @@ pub fn render_my_files(frame: &mut Frame, area: Rect, app: &mut App) {
     );
 
     // 3. Scrollable list of uploaded files
-    let list_inner = exabind::render_sub_box(
-        frame,
-        list_area,
-        "Danh sách file đã upload (mới nhất ở trên)",
-        palette::SKY,
-        false,
-        0.45,
-    );
+    let list_block = Block::default()
+        .title(Span::styled(" Danh sách file đã upload (mới nhất ở trên) ", theme.muted))
+        .borders(Borders::ALL)
+        .border_style(theme.border_inactive);
+    let list_inner = list_block.inner(list_area);
+    frame.render_widget(list_block, list_area);
 
     app.hitboxes.my_files_list_area = list_inner;
 

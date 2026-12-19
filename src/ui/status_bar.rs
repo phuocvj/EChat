@@ -7,10 +7,8 @@ use ratatui::{
 
 use crate::app::{App, ChatFocus, Overlay, Screen, SidebarTab, UpdateState};
 use crate::config::ChatUiStyle;
-use crate::ui::exabind::{self, palette};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
-    exabind::fill_surface(frame, area, palette::CANVAS_BG);
     let theme = &app.theme;
     app.hitboxes.status_update_badge = Rect::default();
     app.hitboxes.status_notify_badge = Rect::default();

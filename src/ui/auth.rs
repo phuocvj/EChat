@@ -1,22 +1,39 @@
 use ratatui::{
     layout::{Alignment, Rect},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Block, Borders, Paragraph},
     Frame,
 };
 
 use crate::app::{App, AuthField, AuthMode};
-use crate::ui::exabind::{self, palette};
 use crate::ui::{centered_rect, render_input_line};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = &app.theme;
-    let popup = centered_rect(54, 17, area);
-    let accent = match app.auth_mode {
-        AuthMode::Login => palette::SKY,
-        AuthMode::Register => palette::MINT,
-    };
-    let inner = exabind::render_panel(frame, popup, "EChat • Welcome", accent, true, true, 0.0);
+    let popup = centered_rect(58, 17, area);
+
+    let switch_key = if cfg!(target_os = "macos") { "<Ctrl+T>" } else { "<F2>" };
+    let cfg_key = if cfg!(target_os = "macos") { "<Ctrl+S>" } else { "<F1>" };
+    let title = Line::from(Span::styled(" EChat • Welcome ", theme.title)).centered();
+    let instructions = Line::from(vec![
+        Span::styled(" Switch ", theme.text),
+        Span::styled(switch_key, theme.key),
+        Span::styled(" Submit ", theme.text),
+        Span::styled("<Enter>", theme.key),
+        Span::styled(" Config ", theme.text),
+        Span::styled(cfg_key, theme.key),
+        Span::styled(" Quit ", theme.text),
+        Span::styled("<Esc> ", theme.key),
+    ])
+    .centered();
+
+    let outer = Block::default()
+        .title(title)
+        .title_bottom(instructions)
+        .borders(Borders::ALL)
+        .border_style(theme.border);
+    let inner = outer.inner(popup);
+    frame.render_widget(outer, popup);
 
     let x = inner.x + 2;
     let w = inner.width.saturating_sub(4);
@@ -73,8 +90,19 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     app.hitboxes.auth_user_field = user_rect;
     let user_focused = app.auth_field == AuthField::Username;
-    let user_inner =
-        exabind::render_sub_box(frame, user_rect, "Username", palette::SKY, user_focused, 0.25);
+    let user_block = Block::default()
+        .title(Span::styled(
+            " Username ",
+            if user_focused { theme.title } else { theme.muted },
+        ))
+        .borders(Borders::ALL)
+        .border_style(if user_focused {
+            theme.border
+        } else {
+            theme.border_inactive
+        });
+    let user_inner = user_block.inner(user_rect);
+    frame.render_widget(user_block, user_rect);
     frame.render_widget(
         Paragraph::new(render_input_line(
             &app.auth_username,
@@ -96,8 +124,19 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     app.hitboxes.auth_pass_field = pass_rect;
     let pass_focused = app.auth_field == AuthField::Password;
-    let pass_inner =
-        exabind::render_sub_box(frame, pass_rect, "Password", palette::ROSE, pass_focused, 0.5);
+    let pass_block = Block::default()
+        .title(Span::styled(
+            " Password ",
+            if pass_focused { theme.title } else { theme.muted },
+        ))
+        .borders(Borders::ALL)
+        .border_style(if pass_focused {
+            theme.border
+        } else {
+            theme.border_inactive
+        });
+    let pass_inner = pass_block.inner(pass_rect);
+    frame.render_widget(pass_block, pass_rect);
     frame.render_widget(
         Paragraph::new(render_input_line(
             &app.auth_password,
@@ -131,22 +170,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         submit_rect,
     );
 
-    // Bottom server config link
-    let cfg_rect = Rect {
-        x,
-        y: inner.y + 14,
-        width: w,
+    // Clickable server config hitbox on bottom border
+    app.hitboxes.auth_config_btn = Rect {
+        x: popup.x + popup.width / 2,
+        y: popup.y + popup.height.saturating_sub(1),
+        width: popup.width / 2,
         height: 1,
     };
-    app.hitboxes.auth_config_btn = cfg_rect;
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(if cfg!(target_os = "macos") { "Ctrl+T" } else { "F2" }, theme.key),
-            Span::styled(": switch Login/Register   ", theme.muted),
-            Span::styled(if cfg!(target_os = "macos") { "Ctrl+S" } else { "F1" }, theme.key),
-            Span::styled(": Supabase config", theme.muted),
-        ]))
-        .alignment(Alignment::Center),
-        cfg_rect,
-    );
 }

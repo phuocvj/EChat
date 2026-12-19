@@ -4,7 +4,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Block, Borders, Paragraph},
     Frame,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -13,7 +13,6 @@ use crate::app::{App, ChatFocus, MessageActionTarget, Overlay, ReplyTarget, Side
 use crate::config::ChatUiStyle;
 use crate::media::{decode_square_image, file_type_badge, format_bytes, render_square_thumb_lines};
 use crate::models::AttachmentMeta;
-use crate::ui::exabind::{self, palette};
 use crate::ui::render_multiline_input;
 use ratatui_image::picker::Picker;
 use ratatui_image::protocol::Protocol;
@@ -151,23 +150,19 @@ fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
     let sidebar_focused = app.chat_focus == ChatFocus::Sidebar;
 
     let title = match &app.session {
-        Some(s) => format!("EChat • @{}", s.username),
-        None => "EChat".to_string(),
+        Some(s) => format!(" EChat • @{} ", s.username),
+        None => " EChat ".to_string(),
     };
-    let sidebar_accent = match app.sidebar_tab {
-        SidebarTab::Friends => palette::SKY,
-        SidebarTab::Rooms => palette::MINT,
-        SidebarTab::Private => palette::LAVENDER,
-    };
-    let inner = exabind::render_panel(
-        frame,
-        area,
-        &title,
-        sidebar_accent,
-        sidebar_focused,
-        false,
-        0.0,
-    );
+    let block = Block::default()
+        .title(Line::from(Span::styled(title, theme.title)).centered())
+        .borders(Borders::ALL)
+        .border_style(if sidebar_focused {
+            theme.border
+        } else {
+            theme.border_inactive
+        });
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
 
     if inner.height < 5 || inner.width < 12 {
         return;
@@ -675,15 +670,16 @@ fn render_friend_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
     };
 
     let chat_active = app.chat_focus == ChatFocus::Composer && app.overlay == Overlay::None;
-    let msg_inner = exabind::render_panel(
-        frame,
-        messages_outer,
-        &header_title,
-        palette::MINT,
-        chat_active,
-        false,
-        0.33,
-    );
+    let msg_block = Block::default()
+        .title(Line::from(Span::styled(header_title, theme.title)).centered())
+        .borders(Borders::ALL)
+        .border_style(if chat_active {
+            theme.border
+        } else {
+            theme.border_inactive
+        });
+    let msg_inner = msg_block.inner(messages_outer);
+    frame.render_widget(msg_block, messages_outer);
 
     if let Some(friend) = active_friend {
         let messages = app
@@ -1028,21 +1024,17 @@ fn render_room_chat_pane(frame: &mut Frame, area: Rect, app: &mut App) {
         }
     };
 
-    let room_accent = if app.sidebar_tab == SidebarTab::Private {
-        palette::LAVENDER
-    } else {
-        palette::MINT
-    };
     let chat_active = app.chat_focus == ChatFocus::Composer && app.overlay == Overlay::None;
-    let full_inner = exabind::render_panel(
-        frame,
-        messages_outer,
-        &header_title,
-        room_accent,
-        chat_active,
-        false,
-        0.33,
-    );
+    let msg_block = Block::default()
+        .title(Line::from(Span::styled(header_title, theme.title)).centered())
+        .borders(Borders::ALL)
+        .border_style(if chat_active {
+            theme.border
+        } else {
+            theme.border_inactive
+        });
+    let full_inner = msg_block.inner(messages_outer);
+    frame.render_widget(msg_block, messages_outer);
 
     let Some(room) = active_room else {
         let lines = if app.sidebar_tab == SidebarTab::Private {
@@ -1606,25 +1598,24 @@ fn render_composer(
         " Nhắn tin ".to_string()
     };
 
-    let composer_accent = if is_muted {
-        palette::CORAL
+    let border_style = if is_muted {
+        theme.error
     } else if app.editing_message.is_some() {
-        palette::PEACH
+        theme.warning
     } else if app.replying_to.is_some() {
-        palette::SKY
+        theme.accent
+    } else if composer_focused && app.overlay == Overlay::None {
+        theme.border
     } else {
-        palette::ROSE
+        theme.border_inactive
     };
 
-    let composer_inner = exabind::render_panel(
-        frame,
-        composer_box,
-        &composer_title,
-        composer_accent,
-        composer_focused && app.overlay == Overlay::None,
-        false,
-        0.66,
-    );
+    let composer_block = Block::default()
+        .title(Span::styled(composer_title, theme.title))
+        .borders(Borders::ALL)
+        .border_style(border_style);
+    let composer_inner = composer_block.inner(composer_box);
+    frame.render_widget(composer_block, composer_box);
 
     // Compact clickable [ 📋 Dán ] pill on top-right of composer border
     if enabled && composer_box.width >= 26 {
@@ -1671,15 +1662,13 @@ fn render_composer(
 
 pub fn render_effects(frame: &mut Frame, area: Rect, app: &mut App, selected: usize) {
     let popup = super::centered_rect(46, 9, area);
-    let inner = exabind::render_panel(
-        frame,
-        popup,
-        "Hiệu ứng tin nhắn",
-        palette::ORCHID,
-        true,
-        true,
-        0.15,
-    );
+    frame.render_widget(ratatui::widgets::Clear, popup);
+    let panel = Block::default()
+        .title(Line::from(Span::styled(" Hiệu ứng tin nhắn ", app.theme.title)).centered())
+        .borders(Borders::ALL)
+        .border_style(app.theme.border);
+    let inner = panel.inner(popup);
+    frame.render_widget(panel, popup);
     app.hitboxes.effect_rows.clear();
     let start = (selected + 1).saturating_sub(inner.height as usize);
     let tick = effects::phase();

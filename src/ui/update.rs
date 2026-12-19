@@ -1,33 +1,36 @@
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     text::{Line, Span},
-    widgets::{Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
     Frame,
 };
 
 use crate::app::{App, UpdateState};
 use crate::ui::centered_rect;
-use crate::ui::exabind::{self, palette};
 use crate::updater::CURRENT_VERSION;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let theme = &app.theme;
     let popup = centered_rect(64, 17, area);
+    frame.render_widget(Clear, popup);
 
-    let accent = match &app.update_state {
-        UpdateState::Error(_) => palette::CORAL,
-        UpdateState::Installed { .. } => palette::MINT,
-        _ => palette::SKY,
+    let border_style = match &app.update_state {
+        UpdateState::Error(_) => theme.error,
+        UpdateState::Installed { .. } => theme.success,
+        _ => theme.border,
     };
-    let inner = exabind::render_panel(
-        frame,
-        popup,
-        &format!("EChat Auto-Update (v{CURRENT_VERSION})"),
-        accent,
-        true,
-        true,
-        0.1,
-    );
+    let block = Block::default()
+        .title(
+            Line::from(Span::styled(
+                format!(" EChat Auto-Update (v{CURRENT_VERSION}) "),
+                theme.title,
+            ))
+            .centered(),
+        )
+        .borders(Borders::ALL)
+        .border_style(border_style);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
 
     let [body_area, footer_area] =
         Layout::vertical([Constraint::Min(4), Constraint::Length(1)]).areas(inner);

@@ -2,13 +2,12 @@ use chrono::Local;
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Block, Borders, Clear, Paragraph},
     Frame,
 };
 
 use crate::app::{App, MembersTab};
 use crate::ui::centered_rect;
-use crate::ui::exabind::{self, palette};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = &app.theme;
@@ -32,7 +31,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         None => "Thành viên phòng".to_string(),
     };
 
-    let inner = exabind::render_panel(frame, popup, &title, palette::SKY, true, true, 0.25);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(Line::from(Span::styled(format!(" {title} "), theme.title)).centered())
+        .borders(Borders::ALL)
+        .border_style(theme.border);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
 
     let (list_area, footer_area) = if is_owner {
         let [tabs_area, sep_area, list, footer] = Layout::vertical([

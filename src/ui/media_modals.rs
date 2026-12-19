@@ -2,13 +2,12 @@ use chrono::Local;
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Block, Borders, Clear, Paragraph},
     Frame,
 };
 
 use crate::app::App;
 use crate::media::{decode_zoomed_image, format_bytes, MAX_IMAGES_PER_SEND};
-use crate::ui::exabind::{self, palette};
 use crate::ui::{centered_rect, render_input_line};
 use ratatui_image::{FilterType, Resize, StatefulImage};
 
@@ -17,15 +16,19 @@ pub fn render_send_images(frame: &mut Frame, area: Rect, app: &mut App) {
     let popup = centered_rect(72, 22, area);
 
     let count = app.pending_images.len();
-    let inner = exabind::render_panel(
-        frame,
-        popup,
-        &format!("Gửi Ảnh ({count}/{MAX_IMAGES_PER_SEND}) • Xem nhanh + Lưu gốc 100%"),
-        palette::ORCHID,
-        true,
-        true,
-        0.1,
-    );
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(
+            Line::from(Span::styled(
+                format!(" Gửi Ảnh ({count}/{MAX_IMAGES_PER_SEND}) • Xem nhanh + Lưu gốc 100% "),
+                theme.title,
+            ))
+            .centered(),
+        )
+        .borders(Borders::ALL)
+        .border_style(theme.border);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
 
     let [top_bar, list_area, caption_area, progress_area, footer_area] = Layout::vertical([
         Constraint::Length(1),
@@ -90,14 +93,12 @@ pub fn render_send_images(frame: &mut Frame, area: Rect, app: &mut App) {
     );
 
     // Queued images list (up to 9)
-    let list_inner = exabind::render_sub_box(
-        frame,
-        list_area,
-        "Danh sách ảnh chờ gửi",
-        palette::SKY,
-        false,
-        0.35,
-    );
+    let list_block = Block::default()
+        .title(Span::styled(" Danh sách ảnh chờ gửi ", theme.muted))
+        .borders(Borders::ALL)
+        .border_style(theme.border_inactive);
+    let list_inner = list_block.inner(list_area);
+    frame.render_widget(list_block, list_area);
 
     if app.pending_images.is_empty() {
         let empty = vec![
@@ -151,14 +152,12 @@ pub fn render_send_images(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 
     // Optional caption box
-    let cap_inner = exabind::render_sub_box(
-        frame,
-        caption_area,
-        "Chú thích / Caption (tuỳ chọn)",
-        palette::ROSE,
-        true,
-        0.6,
-    );
+    let cap_block = Block::default()
+        .title(Span::styled(" Chú thích / Caption (tuỳ chọn) ", theme.title))
+        .borders(Borders::ALL)
+        .border_style(theme.border);
+    let cap_inner = cap_block.inner(caption_area);
+    frame.render_widget(cap_block, caption_area);
     frame.render_widget(
         Paragraph::new(render_input_line(
             &app.image_caption_input,
@@ -231,15 +230,13 @@ pub fn render_image_viewer(frame: &mut Frame, area: Rect, app: &mut App) {
         "🖼 Trình Xem Ảnh EChat".to_string()
     };
 
-    let inner = exabind::render_panel(
-        frame,
-        popup,
-        &title,
-        palette::ORCHID,
-        true,
-        true,
-        0.05,
-    );
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(Line::from(Span::styled(format!(" {title} "), theme.title)).centered())
+        .borders(Borders::ALL)
+        .border_style(theme.border);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
 
     let [meta_area, toolbar_area, preview_area, status_area, footer_area] = Layout::vertical([
         Constraint::Length(1),
@@ -331,8 +328,11 @@ pub fn render_image_viewer(frame: &mut Frame, area: Rect, app: &mut App) {
     );
 
     // Full-area crisp in-app image viewport powered by ratatui-image
-    let preview_inner =
-        exabind::render_sub_box(frame, preview_area, "", palette::SKY, false, 0.45);
+    let preview_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme.border_inactive);
+    let preview_inner = preview_block.inner(preview_area);
+    frame.render_widget(preview_block, preview_area);
     app.hitboxes.viewer_preview_area = preview_inner;
 
     let has_source = app.thumb_cache.contains_key(&item.meta.id)

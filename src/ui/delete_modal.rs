@@ -2,28 +2,25 @@ use ratatui::{
     layout::{Alignment, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Block, Borders, Clear, Paragraph},
     Frame,
 };
 
 use crate::app::App;
 use crate::ui::centered_rect;
-use crate::ui::exabind::{self, palette};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = &app.theme;
     let popup_w = 62u16.min(area.width.saturating_sub(2).max(46));
     let popup_h = 13u16.min(area.height.saturating_sub(2).max(11));
     let popup = centered_rect(popup_w, popup_h, area);
-    let inner = exabind::render_panel(
-        frame,
-        popup,
-        "🗑 Xóa tin nhắn",
-        palette::CORAL,
-        true,
-        true,
-        0.1,
-    );
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(Line::from(Span::styled(" 🗑 Xóa tin nhắn ", theme.title)).centered())
+        .borders(Borders::ALL)
+        .border_style(theme.error);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
 
     app.hitboxes.delete_btn_for_me = Rect::default();
     app.hitboxes.delete_btn_for_all = Rect::default();

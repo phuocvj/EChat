@@ -1,14 +1,13 @@
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Block, Borders, Clear, Paragraph},
     Frame,
 };
 
 use crate::app::App;
 use crate::config::ChatUiStyle;
 use crate::ui::centered_rect;
-use crate::ui::exabind::{self, palette};
 
 struct SettingRow<'a> {
     badge: &'a str,
@@ -25,15 +24,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     app.hitboxes.settings_list_area = Rect::default();
     app.hitboxes.settings_btn_test = Rect::default();
 
-    let inner = exabind::render_panel(
-        frame,
-        popup,
-        "⚙ Cài Đặt Giao Diện & Thông Báo (Settings)",
-        palette::AQUA,
-        true,
-        true,
-        0.15,
-    );
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(Line::from(Span::styled(" Cài Đặt Giao Diện & Thông Báo (Settings) ", theme.title)).centered())
+        .borders(Borders::ALL)
+        .border_style(theme.border);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
 
     let [list_area, test_area, info_area, footer_area] = Layout::vertical([
         Constraint::Length(14),
