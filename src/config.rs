@@ -109,6 +109,8 @@ pub struct UserSettings {
     pub notify_servers: bool,
     #[serde(default = "default_true")]
     pub notify_private: bool,
+    #[serde(default = "default_true")]
+    pub notify_friend_presence: bool,
 }
 
 impl Default for UserSettings {
@@ -121,6 +123,7 @@ impl Default for UserSettings {
             notify_dm: true,
             notify_servers: true,
             notify_private: true,
+            notify_friend_presence: true,
         }
     }
 }

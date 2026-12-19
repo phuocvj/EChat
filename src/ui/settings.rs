@@ -19,7 +19,7 @@ struct SettingRow<'a> {
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = &app.theme;
-    let popup = centered_rect(74.min(area.width.saturating_sub(2).max(52)), 23, area);
+    let popup = centered_rect(74.min(area.width.saturating_sub(2).max(52)), 25, area);
 
     app.hitboxes.settings_list_area = Rect::default();
     app.hitboxes.settings_btn_test = Rect::default();
@@ -33,7 +33,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(block, popup);
 
     let [list_area, test_area, info_area, footer_area] = Layout::vertical([
-        Constraint::Length(14),
+        Constraint::Length(16),
         Constraint::Length(3),
         Constraint::Min(1),
         Constraint::Length(1),
@@ -111,11 +111,18 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             description: "Nhận thông báo khi có tin nhắn mới trong các phòng riêng của bạn",
             dimmed: master_off,
         },
+        SettingRow {
+            badge: if s.notify_friend_presence { "[✓ BẬT]" } else { "[✗ TẮT]" },
+            badge_accent: s.notify_friend_presence,
+            label: "Trạng thái bạn bè (Online / Offline)",
+            description: "Gửi thông báo ngay khi bạn bè chuyển sang Online hoặc Offline",
+            dimmed: master_off,
+        },
     ];
 
     app.hitboxes.settings_list_area = list_area;
 
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(14);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(16);
     for (idx, row) in rows.iter().enumerate() {
         let selected = idx == app.settings_selected;
         let toggle_style = if row.dimmed {

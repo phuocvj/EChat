@@ -521,6 +521,7 @@ pub struct App {
     notify_baseline_ready: bool,
     last_seen_dm_ts: HashMap<Uuid, DateTime<Utc>>,
     last_seen_room_ts: HashMap<i32, DateTime<Utc>>,
+    last_friend_online: HashMap<Uuid, bool>,
     pub last_incoming_req_count: usize,
     last_toast_at: Option<Instant>,
     room_keys: HashMap<i32, [u8; 32]>,
@@ -684,6 +685,7 @@ impl App {
             notify_baseline_ready: false,
             last_seen_dm_ts: HashMap::new(),
             last_seen_room_ts: HashMap::new(),
+            last_friend_online: HashMap::new(),
             last_incoming_req_count: 0,
             last_toast_at: None,
             room_keys: HashMap::new(),
@@ -2269,6 +2271,7 @@ impl App {
             self.notify_baseline_ready = false;
             self.last_seen_dm_ts.clear();
             self.last_seen_room_ts.clear();
+            self.last_friend_online.clear();
             self.last_incoming_req_count = 0;
             self.room_keys.clear();
             self.room_fallback_keys.clear();
@@ -2320,6 +2323,7 @@ impl App {
         self.notify_baseline_ready = false;
         self.last_seen_dm_ts.clear();
         self.last_seen_room_ts.clear();
+        self.last_friend_online.clear();
         self.last_incoming_req_count = 0;
         self.room_keys.clear();
         self.room_fallback_keys.clear();
@@ -5214,6 +5218,7 @@ impl App {
                 if let Some(ts) = f.last_message_at {
                     self.last_seen_dm_ts.insert(f.user_id, ts);
                 }
+                self.last_friend_online.insert(f.user_id, f.is_online);
             }
             for r in overview.rooms.iter().chain(overview.private_rooms.iter()) {
                 if let Some(ts) = r.last_message_at {
@@ -5223,6 +5228,34 @@ impl App {
             self.last_incoming_req_count = overview.incoming_requests.len();
             self.notify_baseline_ready = true;
             return;
+        }
+
+        // 0. Friend Online / Offline presence transitions
+        let (went_online, went_offline) =
+            detect_friend_presence_changes(&overview.friends, &mut self.last_friend_online);
+        if self.settings.notifications_enabled && self.settings.notify_friend_presence {
+            let mut status_parts: Vec<String> = Vec::new();
+            if !went_online.is_empty() {
+                let body = format!("🟢 {} vừa Online", format_presence_users(&went_online));
+                self.notifier.send(
+                    "EChat • Bạn bè Online",
+                    body.clone(),
+                    self.settings.notify_sound,
+                );
+                status_parts.push(body);
+            }
+            if !went_offline.is_empty() {
+                let body = format!("⚫ {} vừa Offline", format_presence_users(&went_offline));
+                self.notifier.send(
+                    "EChat • Bạn bè Offline",
+                    body.clone(),
+                    self.settings.notify_sound,
+                );
+                status_parts.push(body);
+            }
+            if !status_parts.is_empty() && !self.status.as_ref().is_some_and(|s| s.is_error) {
+                self.set_status(status_parts.join(" • "), false);
+            }
         }
 
         let my_username = self
@@ -5325,7 +5358,7 @@ impl App {
     }
 
     fn handle_settings_key(&mut self, key: KeyEvent) {
-        const NUM_SETTINGS: usize = 7;
+        const NUM_SETTINGS: usize = 8;
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.overlay = Overlay::None;
@@ -5359,6 +5392,7 @@ impl App {
             4 => self.settings.notify_dm = !self.settings.notify_dm,
             5 => self.settings.notify_servers = !self.settings.notify_servers,
             6 => self.settings.notify_private = !self.settings.notify_private,
+            7 => self.settings.notify_friend_presence = !self.settings.notify_friend_presence,
             _ => return,
         }
         match save_settings(&self.settings) {
@@ -6206,7 +6240,7 @@ impl App {
                         let rel_row = (pos.1 - self.hitboxes.settings_list_area.y) as usize;
                         // Each setting row takes 2 lines (title + description)
                         let idx = rel_row / 2;
-                        if idx < 7 {
+                        if idx < 8 {
                             self.settings_selected = idx;
                             self.toggle_setting_at(idx);
                         }
@@ -6689,5 +6723,125 @@ fn apply_text_key(input: &mut TextInput, key: KeyEvent) {
         KeyCode::Home => input.move_home(),
         KeyCode::End => input.move_end(),
         _ => {}
+    }
+}
+
+fn detect_friend_presence_changes(
+    friends: &[FriendSummary],
+    prev_map: &mut HashMap<Uuid, bool>,
+) -> (Vec<String>, Vec<String>) {
+    let active_ids: HashSet<Uuid> = friends.iter().map(|f| f.user_id).collect();
+    prev_map.retain(|id, _| active_ids.contains(id));
+
+    let mut went_online = Vec::new();
+    let mut went_offline = Vec::new();
+
+    for f in friends {
+        match prev_map.insert(f.user_id, f.is_online) {
+            Some(prev_online) if prev_online != f.is_online => {
+                if f.is_online {
+                    went_online.push(f.username.clone());
+                } else {
+                    went_offline.push(f.username.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (went_online, went_offline)
+}
+
+fn format_presence_users(users: &[String]) -> String {
+    match users.len() {
+        0 => String::new(),
+        1..=3 => users
+            .iter()
+            .map(|u| format!("@{u}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        n => {
+            let head = users[..3]
+                .iter()
+                .map(|u| format!("@{u}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{head} và {} người khác", n - 3)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_friend(id: Uuid, username: &str, is_online: bool) -> FriendSummary {
+        FriendSummary {
+            user_id: id,
+            username: username.to_string(),
+            is_online,
+            last_seen_at: Utc::now(),
+            unread_count: 0,
+            last_message: None,
+            last_message_at: None,
+            public_key: None,
+            peer_last_read_id: 0,
+            is_typing: false,
+            chat_rev: 0,
+        }
+    }
+
+    #[test]
+    fn presence_changes_detect_online_and_offline_without_spurious_alerts() {
+        let u1 = Uuid::from_u128(1);
+        let u2 = Uuid::from_u128(2);
+        let u3 = Uuid::from_u128(3);
+
+        let mut prev = HashMap::new();
+        prev.insert(u1, false);
+        prev.insert(u2, true);
+
+        // Unchanged poll -> no notifications
+        let poll0 = vec![mk_friend(u1, "alice", false), mk_friend(u2, "bob", true)];
+        let (on0, off0) = detect_friend_presence_changes(&poll0, &mut prev);
+        assert!(on0.is_empty());
+        assert!(off0.is_empty());
+
+        // u1 goes Online, u2 goes Offline, u3 is newly added -> only u1 and u2 alert
+        let poll1 = vec![
+            mk_friend(u1, "alice", true),
+            mk_friend(u2, "bob", false),
+            mk_friend(u3, "carol", true),
+        ];
+        let (on1, off1) = detect_friend_presence_changes(&poll1, &mut prev);
+        assert_eq!(on1, vec!["alice"]);
+        assert_eq!(off1, vec!["bob"]);
+        assert_eq!(prev.get(&u3), Some(&true));
+
+        // u2 unfriended, u3 goes Offline -> u2 pruned, u3 alerts Offline
+        let poll2 = vec![mk_friend(u1, "alice", true), mk_friend(u3, "carol", false)];
+        let (on2, off2) = detect_friend_presence_changes(&poll2, &mut prev);
+        assert!(on2.is_empty());
+        assert_eq!(off2, vec!["carol"]);
+        assert!(!prev.contains_key(&u2));
+    }
+
+    #[test]
+    fn format_presence_users_handles_single_batch_and_overflow() {
+        assert_eq!(format_presence_users(&["alice".into()]), "@alice");
+        assert_eq!(
+            format_presence_users(&["alice".into(), "bob".into()]),
+            "@alice, @bob"
+        );
+        assert_eq!(
+            format_presence_users(&[
+                "a".into(),
+                "b".into(),
+                "c".into(),
+                "d".into(),
+                "e".into(),
+            ]),
+            "@a, @b, @c và 2 người khác"
+        );
     }
 }

@@ -632,8 +632,25 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, extensions
 AS $$
+DECLARE
+    v_uid UUID;
 BEGIN
-    DELETE FROM public.user_sessions WHERE token = p_token;
+    DELETE FROM public.user_sessions
+    WHERE token = p_token
+    RETURNING user_id INTO v_uid;
+
+    IF v_uid IS NOT NULL THEN
+        DELETE FROM public.typing_status WHERE user_id = v_uid;
+        IF NOT EXISTS (
+            SELECT 1 FROM public.user_sessions
+            WHERE user_id = v_uid AND expires_at > now()
+        ) THEN
+            UPDATE public.app_users
+            SET last_seen_at = now() - interval '2 minutes'
+            WHERE id = v_uid;
+        END IF;
+    END IF;
+
     RETURN jsonb_build_object('ok', true);
 END;
 $$;
