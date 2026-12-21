@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0B0F17" />
+  <title>EChat</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Loading Splash -->
+    <div id="screen-splash" class="screen active">
+      <div class="splash-box">
+        <div class="brand-logo">E</div>
+        <h1>EChat</h1>
+        <p class="muted">Đang khởi tạo mã hóa đầu cuối...</p>
+        <div class="spinner"></div>
+      </div>
+    </div>
+
+    <!-- Server Setup Screen -->
+    <div id="screen-setup" class="screen">
+      <div class="auth-wrap">
+        <div class="brand-header">
+          <div class="brand-logo sm">E</div>
+          <div>
+            <h2>Cấu hình máy chủ</h2>
+            <p class="muted">Kết nối dự án Supabase EChat</p>
+          </div>
+        </div>
+        <form id="form-setup" class="card form-stack">
+          <label class="field">
+            <span>Supabase URL</span>
+            <input id="setup-url" type="url" placeholder="https://xxxxx.supabase.co" required />
+          </label>
+          <label class="field">
+            <span>Supabase Anon / Publishable Key</span>
+            <input id="setup-key" type="password" placeholder="eyJ... hoặc sb_publishable_..." required />
+          </label>
+          <label class="field">
+            <span>Room KDF Domain (tùy chọn)</span>
+            <input id="setup-domain" type="text" placeholder="echat-e2ee-v1-room-domain::v1" />
+          </label>
+          <button type="submit" class="btn primary full" id="btn-setup-save">Kiểm tra & Lưu cấu hình</button>
+          <button type="button" class="btn ghost full hidden" id="btn-setup-cancel">Quay lại</button>
+        </form>
+      </div>
+    </div>
+
+    <!-- Auth Screen -->
+    <div id="screen-auth" class="screen">
+      <div class="auth-wrap">
+        <div class="brand-header center">
+          <div class="brand-logo">E</div>
+          <h1>EChat</h1>
+          <p class="muted">Nhắn tin mã hóa đầu cuối X25519 + AES-256-GCM</p>
+        </div>
+        <div class="card">
+          <div class="seg-tabs">
+            <button type="button" class="seg-btn active" data-auth-mode="login">Đăng nhập</button>
+            <button type="button" class="seg-btn" data-auth-mode="register">Đăng ký</button>
+          </div>
+          <form id="form-auth" class="form-stack">
+            <label class="field">
+              <span>Tên đăng nhập</span>
+              <input id="auth-username" type="text" autocomplete="username" autocapitalize="none" placeholder="vd: phuoc_dev" required minlength="2" maxlength="32" />
+            </label>
+            <label class="field">
+              <span>Mật khẩu</span>
+              <input id="auth-password" type="password" autocomplete="current-password" placeholder="••••••••" required minlength="4" />
+            </label>
+            <button type="submit" class="btn primary full" id="btn-auth-submit">Đăng nhập</button>
+            <p class="hint-text">Khóa bí mật E2EE được giải mã cục bộ từ mật khẩu bằng PBKDF2-HMAC-SHA256.</p>
+          </form>
+        </div>
+        <button type="button" class="btn link-btn" id="btn-open-setup">⚙ Đổi máy chủ Supabase</button>
+      </div>
+    </div>
+
+    <!-- Main App Shell (Home Tabs) -->
+    <div id="screen-home" class="screen">
+      <header class="top-bar">
+        <div class="top-bar-left">
+          <div class="brand-dot">E</div>
+          <div>
+            <h2 id="home-title">Bạn bè</h2>
+            <div class="sub-status" id="home-subtitle">🔒 E2EE sẵn sàng</div>
+          </div>
+        </div>
+        <div class="top-bar-actions" id="home-actions"></div>
+      </header>
+
+      <main class="home-content" id="home-content"></main>
+
+      <nav class="bottom-nav">
+        <button class="nav-item active" data-tab="friends">
+          <span class="nav-ico">💬</span>
+          <span class="nav-lbl">Bạn bè</span>
+          <span class="nav-badge hidden" id="badge-friends">0</span>
+        </button>
+        <button class="nav-item" data-tab="servers">
+          <span class="nav-ico">🌐</span>
+          <span class="nav-lbl">Máy chủ</span>
+          <span class="nav-badge hidden" id="badge-servers">0</span>
+        </button>
+        <button class="nav-item" data-tab="private">
+          <span class="nav-ico">🔐</span>
+          <span class="nav-lbl">Phòng riêng</span>
+          <span class="nav-badge hidden" id="badge-private">0</span>
+        </button>
+        <button class="nav-item" data-tab="settings">
+          <span class="nav-ico">⚙</span>
+          <span class="nav-lbl">Cài đặt</span>
+        </button>
+      </nav>
+    </div>
+
+    <!-- Chat Conversation Screen -->
+    <div id="screen-chat" class="screen">
+      <header class="chat-bar">
+        <button class="icon-btn" id="btn-chat-back" aria-label="Quay lại">←</button>
+        <div class="chat-head-info" id="chat-head-info">
+          <div class="chat-title-row">
+            <span id="chat-title" class="chat-title">...</span>
+            <span id="chat-e2ee-pill" class="e2ee-pill">🔒 E2EE</span>
+          </div>
+          <div id="chat-status" class="chat-status">Đang tải...</div>
+        </div>
+        <div class="chat-bar-actions">
+          <button class="icon-btn hidden" id="btn-chat-code" title="Sao chép mã phòng">📋</button>
+          <button class="icon-btn" id="btn-chat-menu" title="Tùy chọn">⋮</button>
+        </div>
+      </header>
+
+      <div id="chat-announcement" class="announcement-bar hidden">
+        <span class="ann-ico">📌</span>
+        <span id="chat-announcement-text" class="ann-text"></span>
+      </div>
+
+      <div id="chat-messages" class="messages-scroll"></div>
+
+      <div id="chat-typing" class="typing-bar hidden"></div>
+
+      <div id="chat-reply-bar" class="reply-banner hidden">
+        <div class="reply-banner-body">
+          <div class="reply-banner-title" id="reply-banner-title"></div>
+          <div class="reply-banner-text" id="reply-banner-text"></div>
+        </div>
+        <button class="icon-btn sm" id="btn-cancel-reply">✕</button>
+      </div>
+
+      <div id="pending-attachments" class="pending-bar hidden"></div>
+
+      <div class="composer">
+        <button class="icon-btn composer-btn" id="btn-pick-image" title="Gửi ảnh">📷</button>
+        <button class="icon-btn composer-btn" id="btn-pick-file" title="Gửi tài liệu">📎</button>
+        <input id="input-pick-image" type="file" accept="image/*" multiple class="hidden" />
+        <input id="input-pick-file" type="file" multiple class="hidden" />
+        <textarea id="chat-input" rows="1" placeholder="Nhắn tin mã hóa..."></textarea>
+        <button class="send-btn" id="btn-send" aria-label="Gửi">➤</button>
+      </div>
+    </div>
+
+    <!-- Modal / Bottom Sheet Overlay -->
+    <div id="modal-overlay" class="modal-overlay hidden">
+      <div class="modal-sheet" id="modal-sheet">
+        <div class="modal-head">
+          <h3 id="modal-title">Tiêu đề</h3>
+          <button class="icon-btn sm" id="btn-modal-close">✕</button>
+        </div>
+        <div class="modal-body" id="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- Image Lightbox -->
+    <div id="lightbox" class="lightbox hidden">
+      <div class="lightbox-bar">
+        <span id="lightbox-name" class="lightbox-name"></span>
+        <div>
+          <button class="btn sm primary" id="btn-lightbox-download">⬇ Tải ảnh gốc</button>
+          <button class="icon-btn" id="btn-lightbox-close">✕</button>
+        </div>
+      </div>
+      <div class="lightbox-stage">
+        <img id="lightbox-img" alt="Preview" />
+      </div>
+    </div>
+
+    <!-- Toast Container -->
+    <div id="toast-wrap" class="toast-wrap"></div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

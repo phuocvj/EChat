@@ -9,6 +9,16 @@
 *.old
 *.new
 *.zip
+*.apk
+*.aab
+
+# Tauri Mobile build & Android signing secrets (NEVER commit!)
+mobile/node_modules/
+mobile/src-tauri/target/
+mobile/src-tauri/gen/
+*.keystore
+*.jks
+key.properties
 
 # Local server / build / session / user config (NEVER commit!)
 echat.build.toml
