@@ -361,6 +361,98 @@ pub struct FriendActionResponse {
     pub friendship_id: Option<Uuid>,
 }
 
+// ============================================================================
+// Social Net (Menu #4): Posts, 3-Level Nested Comments & UpVote/DownVote
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SocialPost {
+    pub id: i64,
+    pub author_id: Uuid,
+    pub author_username: String,
+    #[serde(default, deserialize_with = "null_to_empty")]
+    pub content: String,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub upvotes: i32,
+    #[serde(default)]
+    pub downvotes: i32,
+    #[serde(default)]
+    pub score: i32,
+    #[serde(default)]
+    pub my_vote: i8,
+    #[serde(default)]
+    pub comment_count: i32,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SocialComment {
+    pub id: i64,
+    pub post_id: i64,
+    pub author_id: Uuid,
+    pub author_username: String,
+    #[serde(default)]
+    pub parent_id: Option<i64>,
+    #[serde(default)]
+    pub root_id: Option<i64>,
+    #[serde(default = "default_depth_one")]
+    pub depth: u8,
+    pub content: String,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub upvotes: i32,
+    #[serde(default)]
+    pub downvotes: i32,
+    #[serde(default)]
+    pub score: i32,
+    #[serde(default)]
+    pub my_vote: i8,
+}
+
+fn default_depth_one() -> u8 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SocialVotePostResponse {
+    pub post_id: i64,
+    pub upvotes: i32,
+    pub downvotes: i32,
+    pub score: i32,
+    pub my_vote: i8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SocialVoteCommentResponse {
+    pub post_id: i64,
+    pub comment_id: i64,
+    pub upvotes: i32,
+    pub downvotes: i32,
+    pub score: i32,
+    pub my_vote: i8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SocialCreateCommentResponse {
+    pub comment: SocialComment,
+    pub post_comment_count: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SocialDeleteCommentResponse {
+    #[serde(default)]
+    pub ok: bool,
+    pub post_id: i64,
+    pub comment_id: i64,
+    pub post_comment_count: i32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

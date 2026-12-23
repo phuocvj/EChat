@@ -24,9 +24,12 @@ use crate::media::{
 use crate::models::{
     AttachmentMeta, AuthSession, CommunityRoomSummary, FriendRequestItem, FriendSummary,
     JoinRoomResponse, Message, MyFilesOverview, Overview, PrivateRoomActionResponse, RoomBanItem,
-    RoomMemberItem, RoomMessage, SearchUserItem, UserRelation,
+    RoomMemberItem, RoomMessage, SearchUserItem, SocialComment, SocialCreateCommentResponse,
+    SocialDeleteCommentResponse, SocialPost, SocialVoteCommentResponse, SocialVotePostResponse,
+    UserRelation,
 };
 use crate::notify::{self, Notifier};
+use crate::social::{SocialFeedFilter, SocialState, SOCIAL_PAGE_SIZE};
 use crate::supabase::SupabaseClient;
 use crate::theme::Theme;
 use crate::ui::chat::ChatLayoutCache;
@@ -87,6 +90,7 @@ pub enum SidebarTab {
     Friends,
     Rooms,
     Private,
+    Social,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +115,8 @@ pub enum RequestsTab {
 pub enum ConfirmAction {
     RemoveFriend { user_id: Uuid, username: String },
     LeaveRoom { room_id: i32, name: String },
+    DeleteSocialPost { post_id: i64 },
+    DeleteSocialComment { post_id: i64, comment_id: i64 },
     Logout,
 }
 
@@ -131,6 +137,7 @@ pub enum Overlay {
     Confirm(ConfirmAction),
     DeleteMessage,
     Effects(usize),
+    SocialMenu(usize),
     Help,
 }
 
@@ -174,6 +181,7 @@ pub struct Hitboxes {
     pub tab_friends: Rect,
     pub tab_rooms: Rect,
     pub tab_private: Rect,
+    pub tab_social: Rect,
     pub sidebar_friends_area: Rect,
     pub btn_search: Rect,
     pub btn_requests: Rect,
@@ -401,6 +409,47 @@ pub enum BackendEvent {
         version: String,
         result: Result<(PathBuf, PathBuf), String>,
     },
+    SocialPostsLoaded {
+        filter: SocialFeedFilter,
+        append: bool,
+        result: Result<Vec<SocialPost>, String>,
+    },
+    SocialImagesPrepared {
+        added: Vec<PreparedImage>,
+        errors: Vec<String>,
+    },
+    SocialUploadProgress {
+        text: String,
+    },
+    SocialPostCreated {
+        result: Result<SocialPost, String>,
+    },
+    SocialPostDeleted {
+        post_id: i64,
+        result: Result<(), String>,
+    },
+    SocialPostVoted {
+        post_id: i64,
+        result: Result<SocialVotePostResponse, String>,
+    },
+    SocialCommentsLoaded {
+        post_id: i64,
+        result: Result<Vec<SocialComment>, String>,
+    },
+    SocialCommentCreated {
+        post_id: i64,
+        result: Result<SocialCreateCommentResponse, String>,
+    },
+    SocialCommentDeleted {
+        post_id: i64,
+        comment_id: i64,
+        result: Result<SocialDeleteCommentResponse, String>,
+    },
+    SocialCommentVoted {
+        post_id: i64,
+        comment_id: i64,
+        result: Result<SocialVoteCommentResponse, String>,
+    },
 }
 
 pub struct App {
@@ -559,6 +608,9 @@ pub struct App {
     pub hovered_action_hint: Option<&'static str>,
     dm_chat_revs: HashMap<Uuid, i64>,
     room_chat_revs: HashMap<i32, i64>,
+
+    // Social Net (Menu #4) state
+    pub social: SocialState,
 }
 
 impl App {
@@ -713,6 +765,7 @@ impl App {
             hovered_action_hint: None,
             dm_chat_revs: HashMap::new(),
             room_chat_revs: HashMap::new(),
+            social: SocialState::default(),
         };
 
         // Attempt auto-resume only when BOTH DPAPI-protected token AND E2EE private key exist
@@ -767,7 +820,7 @@ impl App {
                 let id = self.active_private_room_id?;
                 self.overview.private_rooms.iter().find(|r| r.id == id)
             }
-            SidebarTab::Friends => None,
+            SidebarTab::Friends | SidebarTab::Social => None,
         }
     }
 
@@ -816,6 +869,9 @@ impl App {
 
         if self.screen == Screen::Chat && self.overlay == Overlay::None {
             self.maybe_trigger_infinite_scroll();
+            if self.sidebar_tab == SidebarTab::Social {
+                self.maybe_trigger_social_infinite_scroll();
+            }
             self.prefetch_active_chat_thumbs();
         }
 
@@ -919,6 +975,7 @@ impl App {
                         });
                     }
                 }
+                SidebarTab::Social => {}
             }
         });
     }
@@ -1052,6 +1109,7 @@ impl App {
                     self.load_older_room_messages_for(rid);
                 }
             }
+            SidebarTab::Social => {}
         }
     }
 
@@ -1065,6 +1123,7 @@ impl App {
                 .active_room()
                 .and_then(|r| self.room_has_more.get(&r.id).copied())
                 .unwrap_or(false),
+            SidebarTab::Social => false,
         }
     }
 
@@ -1076,6 +1135,7 @@ impl App {
             SidebarTab::Rooms | SidebarTab::Private => self
                 .active_room()
                 .is_some_and(|r| self.room_loading_older.contains(&r.id)),
+            SidebarTab::Social => false,
         }
     }
 
@@ -1184,7 +1244,7 @@ impl App {
                                         SidebarTab::Private => {
                                             self.active_private_room_id == Some(r.id)
                                         }
-                                        SidebarTab::Friends => false,
+                                        SidebarTab::Friends | SidebarTab::Social => false,
                                     };
                                     if is_active {
                                         reload_active_room = Some(r.id);
@@ -2130,6 +2190,187 @@ impl App {
                     self.show_update_modal = true;
                 }
             },
+            BackendEvent::SocialPostsLoaded {
+                filter,
+                append,
+                result,
+            } => {
+                if filter != self.social.filter {
+                    return;
+                }
+                self.social.loading_initial = false;
+                self.social.loading_more = false;
+                match result {
+                    Ok(mut posts) => {
+                        self.social.loaded_once = true;
+                        let page_full = (posts.len() as i32) >= SOCIAL_PAGE_SIZE;
+                        self.social.has_more = page_full;
+                        if append {
+                            let existing: HashSet<i64> =
+                                self.social.posts.iter().map(|p| p.id).collect();
+                            for p in posts.drain(..) {
+                                if !existing.contains(&p.id) {
+                                    self.social.posts.push(p);
+                                }
+                            }
+                        } else {
+                            self.social.posts = posts;
+                        }
+                        if self.social.selected_post_id.is_none()
+                            || !self
+                                .social
+                                .posts
+                                .iter()
+                                .any(|p| Some(p.id) == self.social.selected_post_id)
+                        {
+                            self.social.selected_post_id = self.social.posts.first().map(|p| p.id);
+                        }
+                    }
+                    Err(e) => {
+                        self.set_status(format!("Lỗi tải bảng tin Social Net: {e}"), true);
+                    }
+                }
+            }
+            BackendEvent::SocialImagesPrepared { added, errors } => {
+                self.busy_label = None;
+                let mut added_count = 0usize;
+                for img in added {
+                    if self.social.pending_images.len() >= MAX_IMAGES_PER_SEND {
+                        break;
+                    }
+                    self.social.pending_images.push(img);
+                    added_count += 1;
+                }
+                if !errors.is_empty() {
+                    self.set_status(errors[0].clone(), true);
+                } else if added_count > 0 {
+                    self.set_status(
+                        format!(
+                            "Đã đính kèm {added_count} ảnh vào bài viết ({}/{MAX_IMAGES_PER_SEND})",
+                            self.social.pending_images.len()
+                        ),
+                        false,
+                    );
+                }
+            }
+            BackendEvent::SocialUploadProgress { text } => {
+                self.social.upload_status = Some(text);
+            }
+            BackendEvent::SocialPostCreated { result } => {
+                self.social.uploading_post = false;
+                self.social.upload_status = None;
+                match result {
+                    Ok(post) => {
+                        let new_id = post.id;
+                        self.social.post_input.clear();
+                        self.social.pending_images.clear();
+                        self.social.posts.retain(|p| p.id != new_id);
+                        self.social.posts.insert(0, post);
+                        self.social.selected_post_id = Some(new_id);
+                        self.social.feed_scroll = 0;
+                        self.chat_focus = ChatFocus::Sidebar;
+                        self.set_status("✓ Đã đăng bài viết mới lên Social Net!", false);
+                    }
+                    Err(e) => {
+                        self.set_status(format!("Đăng bài thất bại: {e}"), true);
+                    }
+                }
+            }
+            BackendEvent::SocialPostDeleted { post_id, result } => match result {
+                Ok(()) => {
+                    self.social.posts.retain(|p| p.id != post_id);
+                    self.social.comments_by_post.remove(&post_id);
+                    if self.social.opened_post_id == Some(post_id) {
+                        self.social_close_post();
+                    }
+                    if self.social.selected_post_id == Some(post_id) {
+                        self.social.selected_post_id = self.social.posts.first().map(|p| p.id);
+                    }
+                    self.set_status(format!("✓ Đã xóa bài viết #{post_id}"), false);
+                }
+                Err(e) => self.set_status(format!("Xóa bài viết thất bại: {e}"), true),
+            },
+            BackendEvent::SocialPostVoted { post_id, result } => match result {
+                Ok(resp) => {
+                    if let Some(post) = self.social.posts.iter_mut().find(|p| p.id == post_id) {
+                        post.upvotes = resp.upvotes;
+                        post.downvotes = resp.downvotes;
+                        post.score = resp.score;
+                        post.my_vote = resp.my_vote;
+                    }
+                }
+                Err(e) => self.set_status(format!("Vote thất bại: {e}"), true),
+            },
+            BackendEvent::SocialCommentsLoaded { post_id, result } => {
+                self.social.comments_loading = false;
+                match result {
+                    Ok(comments) => {
+                        let count = comments.len() as i32;
+                        if let Some(post) = self.social.posts.iter_mut().find(|p| p.id == post_id) {
+                            post.comment_count = count;
+                        }
+                        self.social.comments_by_post.insert(post_id, comments);
+                    }
+                    Err(e) => self.set_status(format!("Lỗi tải bình luận: {e}"), true),
+                }
+            }
+            BackendEvent::SocialCommentCreated { post_id, result } => {
+                self.social.sending_comment = false;
+                match result {
+                    Ok(resp) => {
+                        let new_cid = resp.comment.id;
+                        let depth = resp.comment.depth;
+                        self.social.comment_input.clear();
+                        self.social.replying_comment = None;
+                        self.social
+                            .comments_by_post
+                            .entry(post_id)
+                            .or_default()
+                            .push(resp.comment);
+                        if let Some(post) = self.social.posts.iter_mut().find(|p| p.id == post_id) {
+                            post.comment_count = resp.post_comment_count;
+                        }
+                        self.social.selected_comment_id = Some(new_cid);
+                        self.set_status(format!("✓ Đã gửi bình luận (Cấp {depth})!"), false);
+                    }
+                    Err(e) => self.set_status(format!("Gửi bình luận thất bại: {e}"), true),
+                }
+            }
+            BackendEvent::SocialCommentDeleted {
+                post_id,
+                comment_id,
+                result,
+            } => match result {
+                Ok(resp) => {
+                    if let Some(post) = self.social.posts.iter_mut().find(|p| p.id == post_id) {
+                        post.comment_count = resp.post_comment_count;
+                    }
+                    if self.social.selected_comment_id == Some(comment_id) {
+                        self.social.selected_comment_id = None;
+                    }
+                    // Reload comments so any cascaded nested replies are cleanly removed
+                    self.social_load_comments(post_id);
+                    self.set_status("✓ Đã xóa bình luận!", false);
+                }
+                Err(e) => self.set_status(format!("Xóa bình luận thất bại: {e}"), true),
+            },
+            BackendEvent::SocialCommentVoted {
+                post_id,
+                comment_id,
+                result,
+            } => match result {
+                Ok(resp) => {
+                    if let Some(list) = self.social.comments_by_post.get_mut(&post_id) {
+                        if let Some(c) = list.iter_mut().find(|c| c.id == comment_id) {
+                            c.upvotes = resp.upvotes;
+                            c.downvotes = resp.downvotes;
+                            c.score = resp.score;
+                            c.my_vote = resp.my_vote;
+                        }
+                    }
+                }
+                Err(e) => self.set_status(format!("Vote bình luận thất bại: {e}"), true),
+            },
         }
     }
 
@@ -2285,6 +2526,7 @@ impl App {
             self.delete_target = None;
             self.dm_chat_revs.clear();
             self.room_chat_revs.clear();
+            self.social.reset();
         }
         self.session = Some(session);
         self.screen = Screen::Chat;
@@ -2340,6 +2582,7 @@ impl App {
         self.delete_target = None;
         self.dm_chat_revs.clear();
         self.room_chat_revs.clear();
+        self.social.reset();
         self.last_chat_click = None;
         self.typing_active = false;
         self.last_typing_sent = None;
@@ -2608,6 +2851,14 @@ impl App {
     }
 
     fn handle_chat_key(&mut self, key: KeyEvent) {
+        if self.sidebar_tab == SidebarTab::Social && key.code == KeyCode::F(2) {
+            self.overlay = if matches!(self.overlay, Overlay::SocialMenu(_)) {
+                Overlay::None
+            } else {
+                Overlay::SocialMenu(0)
+            };
+            return;
+        }
         let is_effects_shortcut = key.code == KeyCode::F(4)
             || (key.modifiers.contains(KeyModifiers::CONTROL)
                 && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')));
@@ -2687,6 +2938,34 @@ impl App {
                 }
                 return;
             }
+            Overlay::SocialMenu(index) => {
+                let entries = self.social_menu_entries();
+                let len = entries.len();
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        let prev = if index == 0 {
+                            len.saturating_sub(1)
+                        } else {
+                            index - 1
+                        };
+                        self.overlay = Overlay::SocialMenu(prev);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        let next = if len == 0 { 0 } else { (index + 1) % len };
+                        self.overlay = Overlay::SocialMenu(next);
+                    }
+                    KeyCode::Enter => {
+                        if let Some(entry) = entries.get(index) {
+                            self.execute_social_menu_action(entry.action);
+                        } else {
+                            self.overlay = Overlay::None;
+                        }
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') => self.overlay = Overlay::None,
+                    _ => {}
+                }
+                return;
+            }
             Overlay::DeleteMessage => {
                 self.handle_delete_message_key(key);
                 return;
@@ -2695,12 +2974,81 @@ impl App {
         }
 
         match self.chat_focus {
-            ChatFocus::Composer => self.handle_composer_key(key),
+            ChatFocus::Composer => {
+                if self.sidebar_tab == SidebarTab::Social {
+                    self.handle_social_composer_key(key);
+                } else {
+                    self.handle_composer_key(key);
+                }
+            }
             ChatFocus::Sidebar => self.handle_normal_chat_key(key),
         }
     }
 
     fn handle_normal_chat_key(&mut self, key: KeyEvent) {
+        if self.sidebar_tab == SidebarTab::Social {
+            match key.code {
+                KeyCode::Char('?') => {
+                    self.overlay = Overlay::Help;
+                    return;
+                }
+                KeyCode::Char('q') => {
+                    self.should_quit = true;
+                    return;
+                }
+                KeyCode::Char('1') => {
+                    self.switch_sidebar_tab(SidebarTab::Friends);
+                    return;
+                }
+                KeyCode::Char('2') => {
+                    self.switch_sidebar_tab(SidebarTab::Rooms);
+                    return;
+                }
+                KeyCode::Char('3') => {
+                    self.switch_sidebar_tab(SidebarTab::Private);
+                    return;
+                }
+                KeyCode::Char('4') => {
+                    return;
+                }
+                KeyCode::Char('h') | KeyCode::Left => {
+                    if self.social.opened_post_id.is_some() {
+                        self.social_close_post();
+                    } else {
+                        self.switch_sidebar_tab(SidebarTab::Friends);
+                    }
+                    return;
+                }
+                KeyCode::Char('/') | KeyCode::Char('s') => {
+                    self.open_search_overlay();
+                    return;
+                }
+                KeyCode::Char('f') => {
+                    self.open_requests_overlay();
+                    return;
+                }
+                KeyCode::Char('M') => {
+                    self.open_my_files_overlay();
+                    return;
+                }
+                KeyCode::Char('S') | KeyCode::Char(',') => {
+                    self.open_settings_overlay();
+                    return;
+                }
+                KeyCode::Char('U') => {
+                    self.open_update_modal();
+                    return;
+                }
+                KeyCode::Char('L') => {
+                    self.overlay = Overlay::Confirm(ConfirmAction::Logout);
+                    return;
+                }
+                _ => {
+                    self.handle_social_normal_key(key);
+                    return;
+                }
+            }
+        }
         match key.code {
             KeyCode::Char('?') => self.overlay = Overlay::Help,
             KeyCode::Esc => {
@@ -2716,11 +3064,13 @@ impl App {
             KeyCode::Char('1') => self.switch_sidebar_tab(SidebarTab::Friends),
             KeyCode::Char('2') => self.switch_sidebar_tab(SidebarTab::Rooms),
             KeyCode::Char('3') => self.switch_sidebar_tab(SidebarTab::Private),
+            KeyCode::Char('4') => self.switch_sidebar_tab(SidebarTab::Social),
             KeyCode::Char('h') | KeyCode::Left => {
                 let next = match self.sidebar_tab {
                     SidebarTab::Friends => SidebarTab::Rooms,
                     SidebarTab::Rooms => SidebarTab::Private,
-                    SidebarTab::Private => SidebarTab::Friends,
+                    SidebarTab::Private => SidebarTab::Social,
+                    SidebarTab::Social => SidebarTab::Friends,
                 };
                 self.switch_sidebar_tab(next);
             }
@@ -2790,16 +3140,19 @@ impl App {
                         }
                     }
                 }
+                SidebarTab::Social => {}
             },
             KeyCode::Char('j') | KeyCode::Down => match self.sidebar_tab {
                 SidebarTab::Friends => self.select_next_friend(),
                 SidebarTab::Rooms => self.select_next_room(),
                 SidebarTab::Private => self.select_next_private_room(),
+                SidebarTab::Social => {}
             },
             KeyCode::Char('k') | KeyCode::Up => match self.sidebar_tab {
                 SidebarTab::Friends => self.select_prev_friend(),
                 SidebarTab::Rooms => self.select_prev_room(),
                 SidebarTab::Private => self.select_prev_private_room(),
+                SidebarTab::Social => {}
             },
             KeyCode::Char('g') => match self.sidebar_tab {
                 SidebarTab::Friends => {
@@ -2817,6 +3170,7 @@ impl App {
                         self.select_private_room_at(0);
                     }
                 }
+                SidebarTab::Social => {}
             },
             KeyCode::Char('G') => match self.sidebar_tab {
                 SidebarTab::Friends => {
@@ -2834,6 +3188,7 @@ impl App {
                         self.select_private_room_at(self.overview.private_rooms.len() - 1);
                     }
                 }
+                SidebarTab::Social => {}
             },
             KeyCode::PageUp | KeyCode::Char('[') => {
                 self.chat_selection = None;
@@ -2897,6 +3252,7 @@ impl App {
                         self.set_status("Nhấn n để tạo phòng riêng hoặc J để nhập mã 6 ký tự!", false);
                     }
                 }
+                SidebarTab::Social => {}
             },
             _ => {}
         }
@@ -3278,6 +3634,15 @@ impl App {
                     });
                 });
             }
+            ConfirmAction::DeleteSocialPost { post_id } => {
+                self.social_delete_post(post_id);
+            }
+            ConfirmAction::DeleteSocialComment {
+                post_id,
+                comment_id,
+            } => {
+                self.social_delete_comment(post_id, comment_id);
+            }
         }
     }
 
@@ -3373,6 +3738,7 @@ impl App {
                     let _ = tx.send(BackendEvent::RoomMessageSent { room_id, result });
                 });
             }
+            SidebarTab::Social => {}
         }
     }
 
@@ -3402,6 +3768,11 @@ impl App {
                             !self.room_messages.contains_key(&room.id),
                         );
                     }
+                }
+            }
+            SidebarTab::Social => {
+                if !self.social.loaded_once {
+                    self.load_social_posts(true);
                 }
             }
         }
@@ -3579,11 +3950,17 @@ impl App {
     }
 
     pub fn open_send_images_overlay(&mut self) {
+        if self.sidebar_tab == SidebarTab::Social {
+            self.chat_focus = ChatFocus::Composer;
+            self.social_launch_image_picker();
+            return;
+        }
         let can_send = match self.sidebar_tab {
             SidebarTab::Friends => self.active_friend_id.is_some(),
             SidebarTab::Rooms | SidebarTab::Private => self
                 .active_room()
                 .is_some_and(|r| r.is_joined && !r.is_muted),
+            SidebarTab::Social => false,
         };
         if !can_send {
             self.set_status(
@@ -3904,6 +4281,36 @@ impl App {
                     }
                 }
             }
+            SidebarTab::Social => {
+                let source_posts: Vec<&SocialPost> = if let Some(open_p) = self.social.opened_post() {
+                    vec![open_p]
+                } else {
+                    self.social.posts.iter().collect()
+                };
+                for post in source_posts {
+                    let img_atts: Vec<&AttachmentMeta> =
+                        post.attachments.iter().filter(|a| a.is_image()).collect();
+                    if img_atts.is_empty() {
+                        continue;
+                    }
+                    let sender = if Some(post.author_id) == my_id {
+                        "You".to_string()
+                    } else {
+                        post.author_username.clone()
+                    };
+                    let total = img_atts.len();
+                    for (pos, att) in img_atts.into_iter().enumerate() {
+                        items.push(ViewerImageItem {
+                            meta: att.clone(),
+                            sender_label: sender.clone(),
+                            created_at: post.created_at,
+                            batch_id: post.id,
+                            batch_pos: pos + 1,
+                            batch_total: total,
+                        });
+                    }
+                }
+            }
         }
 
         if items.is_empty() {
@@ -4091,6 +4498,31 @@ impl App {
                             && !self.thumb_failed.contains(&a.id)
                         {
                             to_fetch.push(a.id);
+                        }
+                    }
+                }
+            }
+            SidebarTab::Social => {
+                if let Some(open_p) = self.social.opened_post() {
+                    for a in &open_p.attachments {
+                        if a.is_image()
+                            && !self.thumb_cache.contains_key(&a.id)
+                            && !self.thumb_in_flight.contains(&a.id)
+                            && !self.thumb_failed.contains(&a.id)
+                        {
+                            to_fetch.push(a.id);
+                        }
+                    }
+                } else {
+                    for post in self.social.posts.iter().take(25) {
+                        for a in &post.attachments {
+                            if a.is_image()
+                                && !self.thumb_cache.contains_key(&a.id)
+                                && !self.thumb_in_flight.contains(&a.id)
+                                && !self.thumb_failed.contains(&a.id)
+                            {
+                                to_fetch.push(a.id);
+                            }
                         }
                     }
                 }
@@ -4299,6 +4731,7 @@ impl App {
             SidebarTab::Rooms | SidebarTab::Private => self
                 .active_room()
                 .is_some_and(|r| r.is_joined && !r.is_muted),
+            SidebarTab::Social => false,
         };
         if !can_send {
             self.set_status(
@@ -4660,6 +5093,7 @@ impl App {
                 .active_room()
                 .filter(|r| r.is_joined && !r.is_muted)
                 .map(|r| (None, Some(r.id))),
+            SidebarTab::Social => None,
         }
     }
 
@@ -4715,6 +5149,7 @@ impl App {
             SidebarTab::Rooms | SidebarTab::Private => self
                 .active_room()
                 .is_some_and(|r| r.is_joined && !r.is_muted),
+            SidebarTab::Social => false,
         }
     }
 
@@ -5143,6 +5578,7 @@ impl App {
                     preview: format_notification_body(&m.content, &m.attachments),
                 })
             }
+            SidebarTab::Social => None,
         }
     }
 
@@ -5297,7 +5733,7 @@ impl App {
                         SidebarTab::Private => {
                             r.is_private && self.active_private_room_id == Some(r.id)
                         }
-                        SidebarTab::Friends => false,
+                        SidebarTab::Friends | SidebarTab::Social => false,
                     };
                     let allowed = if r.is_private {
                         self.settings.notify_private
@@ -5997,15 +6433,19 @@ impl App {
                     }
                 }
                 Overlay::None => {
-                    let paths = media::parse_pasted_paths(text);
-                    let existing_files: Vec<PathBuf> =
-                        paths.into_iter().filter(|p| p.is_file()).collect();
-                    if !existing_files.is_empty() {
-                        self.queue_pasted_paths(existing_files);
-                    } else if self.chat_focus == ChatFocus::Composer {
-                        self.composer.insert_str_multiline(text);
-                        if !self.composer.as_str().trim().is_empty() {
-                            self.notify_typing_activity();
+                    if self.sidebar_tab == SidebarTab::Social {
+                        self.social_handle_paste_text(text);
+                    } else {
+                        let paths = media::parse_pasted_paths(text);
+                        let existing_files: Vec<PathBuf> =
+                            paths.into_iter().filter(|p| p.is_file()).collect();
+                        if !existing_files.is_empty() {
+                            self.queue_pasted_paths(existing_files);
+                        } else if self.chat_focus == ChatFocus::Composer {
+                            self.composer.insert_str_multiline(text);
+                            if !self.composer.as_str().trim().is_empty() {
+                                self.notify_typing_activity();
+                            }
                         }
                     }
                 }
@@ -6258,6 +6698,23 @@ impl App {
                 }
                 return;
             }
+            Overlay::SocialMenu(_) => {
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                    if let Some((_, action)) = self
+                        .social
+                        .hitboxes
+                        .menu_rows
+                        .iter()
+                        .copied()
+                        .find(|(r, _)| rect_contains(*r, pos))
+                    {
+                        self.execute_social_menu_action(action);
+                    } else {
+                        self.overlay = Overlay::None;
+                    }
+                }
+                return;
+            }
             Overlay::DeleteMessage => {
                 if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
                     if rect_contains(self.hitboxes.delete_btn_for_me, pos) {
@@ -6286,15 +6743,29 @@ impl App {
             Overlay::None => {}
         }
 
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            if rect_contains(self.hitboxes.tab_friends, pos) {
+                self.switch_sidebar_tab(SidebarTab::Friends);
+                return;
+            } else if rect_contains(self.hitboxes.tab_rooms, pos) {
+                self.switch_sidebar_tab(SidebarTab::Rooms);
+                return;
+            } else if rect_contains(self.hitboxes.tab_private, pos) {
+                self.switch_sidebar_tab(SidebarTab::Private);
+                return;
+            } else if rect_contains(self.hitboxes.tab_social, pos) {
+                self.switch_sidebar_tab(SidebarTab::Social);
+                return;
+            }
+        }
+
+        if self.sidebar_tab == SidebarTab::Social && self.handle_social_mouse(mouse, pos) {
+            return;
+        }
+
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if rect_contains(self.hitboxes.tab_friends, pos) {
-                    self.switch_sidebar_tab(SidebarTab::Friends);
-                } else if rect_contains(self.hitboxes.tab_rooms, pos) {
-                    self.switch_sidebar_tab(SidebarTab::Rooms);
-                } else if rect_contains(self.hitboxes.tab_private, pos) {
-                    self.switch_sidebar_tab(SidebarTab::Private);
-                } else if rect_contains(self.hitboxes.btn_search, pos) {
+                if rect_contains(self.hitboxes.btn_search, pos) {
                     self.chat_selection = None;
                     self.open_search_overlay();
                 } else if rect_contains(self.hitboxes.btn_requests, pos) {
@@ -6369,6 +6840,7 @@ impl App {
                         SidebarTab::Rooms | SidebarTab::Private => {
                             self.active_room().is_some_and(|r| r.is_joined && !r.is_muted)
                         }
+                        SidebarTab::Social => false,
                     };
                     if can_focus {
                         let now = Instant::now();
@@ -6408,6 +6880,7 @@ impl App {
                                 self.select_private_room_at(idx);
                             }
                         }
+                        SidebarTab::Social => {}
                     }
                 } else {
                     self.chat_selection = None;
@@ -6543,6 +7016,7 @@ impl App {
                         SidebarTab::Friends => self.select_prev_friend(),
                         SidebarTab::Rooms => self.select_prev_room(),
                         SidebarTab::Private => self.select_prev_private_room(),
+                        SidebarTab::Social => {}
                     }
                 }
             }
@@ -6556,6 +7030,7 @@ impl App {
                         SidebarTab::Friends => self.select_next_friend(),
                         SidebarTab::Rooms => self.select_next_room(),
                         SidebarTab::Private => self.select_next_private_room(),
+                        SidebarTab::Social => {}
                     }
                 }
             }
@@ -6583,7 +7058,15 @@ impl App {
                 Overlay::SendImages => self.image_caption_input.selected_text(),
                 Overlay::SendFiles => self.file_caption_input.selected_text(),
                 Overlay::None if self.chat_focus == ChatFocus::Composer => {
-                    self.composer.selected_text()
+                    if self.sidebar_tab == SidebarTab::Social {
+                        if self.social.opened_post_id.is_some() {
+                            self.social.comment_input.selected_text()
+                        } else {
+                            self.social.post_input.selected_text()
+                        }
+                    } else {
+                        self.composer.selected_text()
+                    }
                 }
                 _ => None,
             },
@@ -6635,7 +7118,7 @@ fn format_notification_body(content: &str, attachments: &[AttachmentMeta]) -> St
     }
 }
 
-fn rect_contains(rect: Rect, (x, y): (u16, u16)) -> bool {
+pub(crate) fn rect_contains(rect: Rect, (x, y): (u16, u16)) -> bool {
     rect.width > 0
         && rect.height > 0
         && x >= rect.x
@@ -6644,7 +7127,7 @@ fn rect_contains(rect: Rect, (x, y): (u16, u16)) -> bool {
         && y < rect.y + rect.height
 }
 
-fn is_paste_shortcut(key: KeyEvent) -> bool {
+pub(crate) fn is_paste_shortcut(key: KeyEvent) -> bool {
     match key.code {
         KeyCode::Char('v') | KeyCode::Char('V') => key
             .modifiers
@@ -6655,7 +7138,7 @@ fn is_paste_shortcut(key: KeyEvent) -> bool {
     }
 }
 
-fn apply_text_key(input: &mut TextInput, key: KeyEvent) {
+pub(crate) fn apply_text_key(input: &mut TextInput, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);

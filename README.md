@@ -46,6 +46,11 @@
 - **10 Máy chủ cộng đồng (`Máy chủ 1` → `Máy chủ 10`)**: Mỗi máy chủ giới hạn tối đa **500 thành viên** (xử lý nguyên tử `SELECT ... FOR UPDATE`).
 - **Phòng Private theo mã mời 6 ký tự**: Tự tạo phòng riêng (`n`) sinh mã 6 ký tự duy nhất không trùng, chia sẻ để bạn bè tham gia (`J`). Chủ phòng có đầy đủ quyền **Ghim thông báo trên đầu phòng (`a`)**, **Mute (cấm chat)**, **Kick (xóa)**, và **Ban / Unban (`m`)**.
 
+### Social Net (Menu số 4 — Mạng xã hội Terminal)
+- **Bảng tin cuộn vô hạn (Infinite Scroll)**: Lọc theo **Mới nhất** (`new`), **Nổi bật** (`top`) hoặc **Bài của tôi**, tự động nạp trang tiếp theo khi cuộn xuống gần cuối.
+- **Khung đăng bài trực tiếp kèm ảnh**: Soạn thảo nhiều dòng ngay trên bảng tin, đính kèm tối đa **9 ảnh/bài** từ máy (`p`/`Ctrl+P`) hoặc dán thẳng từ Clipboard (`Ctrl+V`), hiển thị thumbnail HD ngay trong bài viết và click để mở trình xem HD & tải ảnh gốc.
+- **Bình luận 3 cấp & Bình chọn (UpVote / DownVote)**: Hỗ trợ bình luận phân cấp cây 3 tầng (`Cấp 1 → Cấp 2 → Cấp 3`) và phản ứng **UpVote (`▲`) / DownVote (`▼`)** cho cả bài viết lẫn bình luận.
+
 ### Gửi Ảnh, Tài liệu & Dán trực tiếp từ Clipboard
 - **Gửi nhiều ảnh (tối đa 9 ảnh/lần)**: Tự tối ưu bản preview HD xem ngay trong app (click vào ảnh để mở trình xem HD) đồng thời lưu ảnh gốc không nén để tải về bất cứ lúc nào.
 - **Chia sẻ tài liệu (`Word`, `Excel`, `PowerPoint`, `PDF`, `ZIP`, `TXT`...)**: Tối đa 5 file/lần (tối đa 50 MB/file), lưu trên **Supabase Storage** với hạn mức mặc định **100 MB / người dùng** kèm trình **Quản lý file & dọn dung lượng (`M`)**.
@@ -103,7 +108,7 @@ Nhấn **`F1`** hoặc **`?`** bất cứ lúc nào trong app để mở bảng 
 
 | Nhóm | Phím / Thao tác | Chức năng |
 |------|-----------------|-----------|
-| **Điều hướng** | `1` / `2` / `3` | Chuyển tab Bạn bè (DM) / Máy chủ / Phòng Private |
+| **Điều hướng** | `1` / `2` / `3` / `4` | Chuyển tab Bạn bè (DM) / Máy chủ / Phòng Private / Social Net |
 | | `j`/`k`, `↑`/`↓` | Chọn hội thoại hoặc phòng chat |
 | | `PgUp` / `PgDn` / `End` / Cuộn chuột | Cuộn vô hạn xem lịch sử / Về tin mới nhất |
 | **Soạn tin** | `i` / `Enter` | Vào phòng / Nhập & gửi tin nhắn |
@@ -119,7 +124,11 @@ Nhấn **`F1`** hoặc **`?`** bất cứ lúc nào trong app để mở bảng 
 | | `f` | Xem & duyệt lời mời kết bạn |
 | | `n` / `J` | Tạo phòng Private / Nhập mã 6 ký tự vào phòng |
 | | `a` / `m` | Ghim thông báo (Chủ phòng) / Quản lý thành viên |
-| | `D` | Hủy kết bạn / Rời phòng chat |
+| | `D` | Hủy kết bạn / Rời phòng / Xóa bài viết & bình luận |
+| **Social Net** | `4` | Mở tab **Social Net** (`4:Net`) |
+| | `c` / `i` / `p` | Viết bài mới / Đính kèm ảnh vào bài (tối đa 9 ảnh) |
+| | `a` (`+`) / `z` (`-`) | **UpVote** (`▲`) / **DownVote** (`▼`) bài viết hoặc bình luận |
+| | `Enter` / `R` / `t` | Mở bình luận 3 cấp / Trả lời bình luận (≤3 cấp) / Đổi bộ lọc |
 | **Hệ thống** | `u` | Đổi giao diện chat (Hiện đại 2 bên / Cơ bản 1 bên) |
 | | `S` hoặc `,` | Cài đặt Thông báo Toast & Giao diện |
 | | `U` | Kiểm tra & tự động cập nhật phiên bản mới |

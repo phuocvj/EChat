@@ -19,6 +19,14 @@ pub fn render(frame: &mut Frame, area: Rect, action: &ConfirmAction, theme: &The
             " Leave Server ",
             format!("Rời khỏi {name}? (Slot thành viên sẽ được giải phóng)"),
         ),
+        ConfirmAction::DeleteSocialPost { post_id } => (
+            " Xóa bài viết ",
+            format!("Xóa vĩnh viễn bài viết #{post_id} và toàn bộ bình luận?"),
+        ),
+        ConfirmAction::DeleteSocialComment { .. } => (
+            " Xóa bình luận ",
+            "Xóa bình luận này và các phản hồi con bên dưới?".to_string(),
+        ),
         ConfirmAction::Logout => (" Logout ", "Log out of your current account?".to_string()),
     };
 

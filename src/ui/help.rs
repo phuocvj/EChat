@@ -24,8 +24,8 @@ const LEFT_SECTIONS: &[HelpSection] = &[
         title: "[Điều hướng & Cuộn]",
         entries: &[
             HelpEntry {
-                keys: "1 / 2 / 3",
-                description: "Tab Bạn bè / Máy chủ / Private",
+                keys: "1 / 2 / 3 / 4",
+                description: "DM / Máy chủ / Private / Social Net",
             },
             HelpEntry {
                 keys: "j/k, ↑/↓",
@@ -98,8 +98,8 @@ const LEFT_SECTIONS: &[HelpSection] = &[
         title: "[Điều hướng & Cuộn (macOS)]",
         entries: &[
             HelpEntry {
-                keys: "1 / 2 / 3",
-                description: "Tab Bạn bè / Máy chủ / Private",
+                keys: "1 / 2 / 3 / 4",
+                description: "DM / Máy chủ / Private / Social Net",
             },
             HelpEntry {
                 keys: "j/k, ↑/↓",
@@ -192,8 +192,12 @@ const RIGHT_SECTIONS: &[HelpSection] = &[
                 description: "Thành viên (M:Mute K:Xóa B:Ban)",
             },
             HelpEntry {
+                keys: "F2 (Social)",
+                description: "Mở popup menu chức năng Social Net",
+            },
+            HelpEntry {
                 keys: "D",
-                description: "Hủy kết bạn / Rời phòng chat",
+                description: "Hủy kết bạn / Rời phòng / Xóa bài",
             },
         ],
     },
@@ -254,8 +258,12 @@ const RIGHT_SECTIONS: &[HelpSection] = &[
                 description: "Thành viên (M:Mute K:Xóa B:Ban)",
             },
             HelpEntry {
+                keys: "F2 (Social)",
+                description: "Mở popup menu chức năng Social Net",
+            },
+            HelpEntry {
                 keys: "D",
-                description: "Hủy kết bạn / Rời phòng chat",
+                description: "Hủy kết bạn / Rời phòng / Xóa bài",
             },
         ],
     },

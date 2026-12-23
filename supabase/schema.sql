@@ -298,6 +298,84 @@ CREATE TABLE IF NOT EXISTS public.conversation_revisions (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- ============================================================================
+-- Social Net (Menu #4): Posts, 3-Level Nested Comments & UpVote/DownVote
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.social_posts (
+    id          BIGSERIAL PRIMARY KEY,
+    author_id   UUID NOT NULL REFERENCES public.app_users(id) ON DELETE CASCADE,
+    content     TEXT NOT NULL DEFAULT '' CHECK (char_length(content) <= 8000),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_social_posts_id_desc
+    ON public.social_posts (id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_social_posts_author_id
+    ON public.social_posts (author_id, id DESC);
+
+-- Link chat_attachments to social_posts (for multi-image posts, reusing preview + lossless chunks)
+ALTER TABLE public.chat_attachments
+    ADD COLUMN IF NOT EXISTS social_post_id BIGINT REFERENCES public.social_posts(id) ON DELETE CASCADE;
+
+CREATE INDEX IF NOT EXISTS idx_chat_attachments_social_post
+    ON public.chat_attachments (social_post_id, sort_order)
+    WHERE social_post_id IS NOT NULL;
+
+-- 3-level nested comments (depth 1 = root comment, depth 2 = reply, depth 3 = nested reply)
+CREATE TABLE IF NOT EXISTS public.social_comments (
+    id          BIGSERIAL PRIMARY KEY,
+    post_id     BIGINT NOT NULL REFERENCES public.social_posts(id) ON DELETE CASCADE,
+    author_id   UUID NOT NULL REFERENCES public.app_users(id) ON DELETE CASCADE,
+    parent_id   BIGINT REFERENCES public.social_comments(id) ON DELETE CASCADE,
+    root_id     BIGINT REFERENCES public.social_comments(id) ON DELETE CASCADE,
+    depth       SMALLINT NOT NULL DEFAULT 1 CHECK (depth BETWEEN 1 AND 3),
+    content     TEXT NOT NULL CHECK (char_length(trim(content)) BETWEEN 1 AND 4000),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_social_comments_post_id
+    ON public.social_comments (post_id, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_social_comments_parent_id
+    ON public.social_comments (parent_id)
+    WHERE parent_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_social_comments_root_id
+    ON public.social_comments (root_id)
+    WHERE root_id IS NOT NULL;
+
+-- Reactions / Votes (UpVote = +1, DownVote = -1) on both posts and comments
+CREATE TABLE IF NOT EXISTS public.social_votes (
+    id          BIGSERIAL PRIMARY KEY,
+    user_id     UUID NOT NULL REFERENCES public.app_users(id) ON DELETE CASCADE,
+    post_id     BIGINT REFERENCES public.social_posts(id) ON DELETE CASCADE,
+    comment_id  BIGINT REFERENCES public.social_comments(id) ON DELETE CASCADE,
+    vote        SMALLINT NOT NULL CHECK (vote IN (-1, 1)),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK ((post_id IS NOT NULL)::int + (comment_id IS NOT NULL)::int = 1)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_social_votes_user_post
+    ON public.social_votes (user_id, post_id)
+    WHERE post_id IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_social_votes_user_comment
+    ON public.social_votes (user_id, comment_id)
+    WHERE comment_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_social_votes_post_id
+    ON public.social_votes (post_id)
+    WHERE post_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_social_votes_comment_id
+    ON public.social_votes (comment_id)
+    WHERE comment_id IS NOT NULL;
+
 -- One-time schema migration tracker
 CREATE TABLE IF NOT EXISTS public.echat_migrations (
     name       TEXT PRIMARY KEY,
@@ -347,6 +425,9 @@ ALTER TABLE public.typing_status          ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.message_hidden         ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.room_message_hidden    ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.conversation_revisions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.social_posts           ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.social_comments        ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.social_votes           ENABLE ROW LEVEL SECURITY;
 
 REVOKE ALL ON TABLE public.app_users              FROM anon, authenticated;
 REVOKE ALL ON TABLE public.user_sessions          FROM anon, authenticated;
@@ -364,6 +445,9 @@ REVOKE ALL ON TABLE public.typing_status          FROM anon, authenticated;
 REVOKE ALL ON TABLE public.message_hidden         FROM anon, authenticated;
 REVOKE ALL ON TABLE public.room_message_hidden    FROM anon, authenticated;
 REVOKE ALL ON TABLE public.conversation_revisions FROM anon, authenticated;
+REVOKE ALL ON TABLE public.social_posts           FROM anon, authenticated;
+REVOKE ALL ON TABLE public.social_comments        FROM anon, authenticated;
+REVOKE ALL ON TABLE public.social_votes           FROM anon, authenticated;
 
 -- ----------------------------------------------------------------------------
 -- 3. Internal Helper: Resolve & Refresh Session
@@ -1471,7 +1555,8 @@ BEGIN
           AND uploader_id = v_uid
           AND is_complete = true
           AND dm_message_id IS NULL
-          AND room_message_id IS NULL;
+          AND room_message_id IS NULL
+          AND social_post_id IS NULL;
 
         IF v_valid_count <> v_att_count THEN
             RAISE EXCEPTION 'Một hoặc nhiều ảnh chưa tải lên xong hoặc không hợp lệ';
@@ -1940,7 +2025,8 @@ BEGIN
           AND uploader_id = v_uid
           AND is_complete = true
           AND dm_message_id IS NULL
-          AND room_message_id IS NULL;
+          AND room_message_id IS NULL
+          AND social_post_id IS NULL;
 
         IF v_valid_count <> v_att_count THEN
             RAISE EXCEPTION 'Một hoặc nhiều ảnh chưa tải lên xong hoặc không hợp lệ';
@@ -2484,7 +2570,7 @@ AS $$
 DECLARE
     v_att RECORD;
 BEGIN
-    SELECT uploader_id, dm_message_id, room_message_id INTO v_att
+    SELECT uploader_id, dm_message_id, room_message_id, social_post_id INTO v_att
     FROM public.chat_attachments
     WHERE id = p_attachment_id;
 
@@ -2494,6 +2580,13 @@ BEGIN
 
     IF v_att.uploader_id = p_user_id THEN
         RETURN true;
+    END IF;
+
+    IF v_att.social_post_id IS NOT NULL THEN
+        RETURN EXISTS (
+            SELECT 1 FROM public.social_posts sp
+            WHERE sp.id = v_att.social_post_id
+        );
     END IF;
 
     IF v_att.dm_message_id IS NOT NULL THEN
@@ -3027,6 +3120,8 @@ BEGIN
                      WHERE rm.id = a.room_message_id),
                     'Phòng chat'
                 )
+                WHEN a.social_post_id IS NOT NULL THEN
+                    '🌐 Social Net #' || a.social_post_id::text
                 ELSE 'Chưa đính kèm'
             END
         ) AS file_row
@@ -3468,6 +3563,592 @@ BEGIN
 END;
 $$;
 
+-- ============================================================================
+-- 4.39 - 4.46 Social Net RPCs (Posts, 3-Level Comments, UpVote/DownVote)
+-- ============================================================================
+
+-- 4.39 Get Social Feed Posts (Infinite Scroll via before_id or offset; sort: 'new' | 'top')
+CREATE OR REPLACE FUNCTION public.echat_social_get_posts(
+    p_token TEXT,
+    p_before_id BIGINT DEFAULT NULL,
+    p_limit INT DEFAULT 15,
+    p_sort TEXT DEFAULT 'new',
+    p_author_only BOOLEAN DEFAULT false,
+    p_offset INT DEFAULT 0
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+    v_uid    UUID;
+    v_limit  INT := LEAST(GREATEST(COALESCE(p_limit, 15), 1), 50);
+    v_offset INT := GREATEST(COALESCE(p_offset, 0), 0);
+    v_sort   TEXT := lower(trim(COALESCE(p_sort, 'new')));
+    v_posts  JSONB;
+BEGIN
+    v_uid := public._echat_resolve_session(p_token);
+
+    IF v_sort = 'top' THEN
+        SELECT COALESCE(jsonb_agg(post_obj ORDER BY sort_score DESC, post_id DESC), '[]'::jsonb)
+        INTO v_posts
+        FROM (
+            SELECT
+                p.id AS post_id,
+                COALESCE((SELECT SUM(v.vote) FROM public.social_votes v WHERE v.post_id = p.id), 0) AS sort_score,
+                jsonb_build_object(
+                    'id', p.id,
+                    'author_id', p.author_id,
+                    'author_username', u.username,
+                    'content', p.content,
+                    'created_at', p.created_at,
+                    'updated_at', p.updated_at,
+                    'upvotes', COALESCE((SELECT count(*)::int FROM public.social_votes v WHERE v.post_id = p.id AND v.vote = 1), 0),
+                    'downvotes', COALESCE((SELECT count(*)::int FROM public.social_votes v WHERE v.post_id = p.id AND v.vote = -1), 0),
+                    'score', COALESCE((SELECT SUM(v.vote)::int FROM public.social_votes v WHERE v.post_id = p.id), 0),
+                    'my_vote', COALESCE((SELECT v.vote::int FROM public.social_votes v WHERE v.post_id = p.id AND v.user_id = v_uid), 0),
+                    'comment_count', COALESCE((SELECT count(*)::int FROM public.social_comments c WHERE c.post_id = p.id), 0),
+                    'attachments', COALESCE((
+                        SELECT jsonb_agg(jsonb_build_object(
+                            'id', a.id,
+                            'kind', COALESCE(a.kind, 'image'),
+                            'filename', a.filename,
+                            'mime_type', a.mime_type,
+                            'width', a.width,
+                            'height', a.height,
+                            'original_size', a.original_size,
+                            'thumb_size', a.thumb_size,
+                            'total_chunks', a.total_chunks,
+                            'storage_bucket', a.storage_bucket,
+                            'storage_path', a.storage_path
+                        ) ORDER BY a.sort_order ASC)
+                        FROM public.chat_attachments a
+                        WHERE a.social_post_id = p.id
+                    ), '[]'::jsonb)
+                ) AS post_obj
+            FROM public.social_posts p
+            JOIN public.app_users u ON u.id = p.author_id
+            WHERE (NOT COALESCE(p_author_only, false) OR p.author_id = v_uid)
+            ORDER BY sort_score DESC, p.id DESC
+            OFFSET v_offset
+            LIMIT v_limit
+        ) sub;
+    ELSE
+        SELECT COALESCE(jsonb_agg(post_obj ORDER BY post_id DESC), '[]'::jsonb)
+        INTO v_posts
+        FROM (
+            SELECT
+                p.id AS post_id,
+                jsonb_build_object(
+                    'id', p.id,
+                    'author_id', p.author_id,
+                    'author_username', u.username,
+                    'content', p.content,
+                    'created_at', p.created_at,
+                    'updated_at', p.updated_at,
+                    'upvotes', COALESCE((SELECT count(*)::int FROM public.social_votes v WHERE v.post_id = p.id AND v.vote = 1), 0),
+                    'downvotes', COALESCE((SELECT count(*)::int FROM public.social_votes v WHERE v.post_id = p.id AND v.vote = -1), 0),
+                    'score', COALESCE((SELECT SUM(v.vote)::int FROM public.social_votes v WHERE v.post_id = p.id), 0),
+                    'my_vote', COALESCE((SELECT v.vote::int FROM public.social_votes v WHERE v.post_id = p.id AND v.user_id = v_uid), 0),
+                    'comment_count', COALESCE((SELECT count(*)::int FROM public.social_comments c WHERE c.post_id = p.id), 0),
+                    'attachments', COALESCE((
+                        SELECT jsonb_agg(jsonb_build_object(
+                            'id', a.id,
+                            'kind', COALESCE(a.kind, 'image'),
+                            'filename', a.filename,
+                            'mime_type', a.mime_type,
+                            'width', a.width,
+                            'height', a.height,
+                            'original_size', a.original_size,
+                            'thumb_size', a.thumb_size,
+                            'total_chunks', a.total_chunks,
+                            'storage_bucket', a.storage_bucket,
+                            'storage_path', a.storage_path
+                        ) ORDER BY a.sort_order ASC)
+                        FROM public.chat_attachments a
+                        WHERE a.social_post_id = p.id
+                    ), '[]'::jsonb)
+                ) AS post_obj
+            FROM public.social_posts p
+            JOIN public.app_users u ON u.id = p.author_id
+            WHERE (p_before_id IS NULL OR p.id < p_before_id)
+              AND (NOT COALESCE(p_author_only, false) OR p.author_id = v_uid)
+            ORDER BY p.id DESC
+            LIMIT v_limit
+        ) sub;
+    END IF;
+
+    RETURN v_posts;
+END;
+$$;
+
+-- 4.40 Create Social Post (text and/or up to 9 images)
+CREATE OR REPLACE FUNCTION public.echat_social_create_post(
+    p_token TEXT,
+    p_content TEXT,
+    p_attachment_ids UUID[] DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+    v_uid         UUID;
+    v_username    TEXT;
+    v_content     TEXT := trim(COALESCE(p_content, ''));
+    v_att_ids     UUID[] := COALESCE(p_attachment_ids, ARRAY[]::UUID[]);
+    v_att_count   INT := COALESCE(array_length(v_att_ids, 1), 0);
+    v_valid_count INT;
+    v_post        RECORD;
+    v_attachments JSONB;
+BEGIN
+    v_uid := public._echat_resolve_session(p_token);
+
+    PERFORM public._echat_consume_rate_limit(
+        'social_post:' || v_uid::text,
+        10,
+        300,
+        'Bạn đăng bài quá nhanh, hãy chờ một lát'
+    );
+
+    IF v_att_count > 9 THEN
+        RAISE EXCEPTION 'Mỗi bài viết chỉ hỗ trợ tối đa 9 ảnh';
+    END IF;
+
+    IF (char_length(v_content) = 0 AND v_att_count = 0) OR char_length(v_content) > 8000 THEN
+        RAISE EXCEPTION 'Bài viết cần có nội dung (1-8000 ký tự) hoặc đính kèm ít nhất 1 ảnh';
+    END IF;
+
+    IF v_att_count > 0 THEN
+        SELECT count(*)::int INTO v_valid_count
+        FROM public.chat_attachments
+        WHERE id = ANY(v_att_ids)
+          AND uploader_id = v_uid
+          AND is_complete = true
+          AND dm_message_id IS NULL
+          AND room_message_id IS NULL
+          AND social_post_id IS NULL;
+
+        IF v_valid_count <> v_att_count THEN
+            RAISE EXCEPTION 'Một hoặc nhiều ảnh chưa tải lên xong hoặc không hợp lệ';
+        END IF;
+    END IF;
+
+    SELECT username INTO v_username
+    FROM public.app_users
+    WHERE id = v_uid;
+
+    INSERT INTO public.social_posts (author_id, content)
+    VALUES (v_uid, v_content)
+    RETURNING * INTO v_post;
+
+    IF v_att_count > 0 THEN
+        UPDATE public.chat_attachments a
+        SET social_post_id = v_post.id,
+            sort_order = ord.idx - 1
+        FROM unnest(v_att_ids) WITH ORDINALITY AS ord(att_id, idx)
+        WHERE a.id = ord.att_id;
+    END IF;
+
+    SELECT COALESCE(jsonb_agg(jsonb_build_object(
+        'id', a.id,
+        'kind', COALESCE(a.kind, 'image'),
+        'filename', a.filename,
+        'mime_type', a.mime_type,
+        'width', a.width,
+        'height', a.height,
+        'original_size', a.original_size,
+        'thumb_size', a.thumb_size,
+        'total_chunks', a.total_chunks,
+        'storage_bucket', a.storage_bucket,
+        'storage_path', a.storage_path
+    ) ORDER BY a.sort_order ASC), '[]'::jsonb)
+    INTO v_attachments
+    FROM public.chat_attachments a
+    WHERE a.social_post_id = v_post.id;
+
+    RETURN jsonb_build_object(
+        'id', v_post.id,
+        'author_id', v_post.author_id,
+        'author_username', v_username,
+        'content', v_post.content,
+        'created_at', v_post.created_at,
+        'updated_at', v_post.updated_at,
+        'upvotes', 0,
+        'downvotes', 0,
+        'score', 0,
+        'my_vote', 0,
+        'comment_count', 0,
+        'attachments', v_attachments
+    );
+END;
+$$;
+
+-- 4.41 Delete Social Post (author only; cascades comments, votes & attachments)
+CREATE OR REPLACE FUNCTION public.echat_social_delete_post(
+    p_token TEXT,
+    p_post_id BIGINT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+    v_uid       UUID;
+    v_author_id UUID;
+BEGIN
+    v_uid := public._echat_resolve_session(p_token);
+
+    SELECT author_id INTO v_author_id
+    FROM public.social_posts
+    WHERE id = p_post_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Không tìm thấy bài viết';
+    END IF;
+
+    IF v_author_id <> v_uid THEN
+        RAISE EXCEPTION 'Bạn chỉ có thể xóa bài viết của chính mình';
+    END IF;
+
+    DELETE FROM public.social_posts WHERE id = p_post_id;
+
+    RETURN jsonb_build_object('ok', true, 'post_id', p_post_id);
+END;
+$$;
+
+-- 4.42 Vote on a Social Post (p_vote: 1 = UpVote, -1 = DownVote, 0 = Clear; clicking same vote toggles off)
+CREATE OR REPLACE FUNCTION public.echat_social_vote_post(
+    p_token TEXT,
+    p_post_id BIGINT,
+    p_vote SMALLINT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+    v_uid       UUID;
+    v_existing  SMALLINT;
+    v_my_vote   SMALLINT := 0;
+    v_up        INT;
+    v_down      INT;
+BEGIN
+    v_uid := public._echat_resolve_session(p_token);
+
+    IF p_vote NOT IN (-1, 0, 1) THEN
+        RAISE EXCEPTION 'Giá trị vote không hợp lệ (chỉ nhận 1, -1 hoặc 0)';
+    END IF;
+
+    IF NOT EXISTS (SELECT 1 FROM public.social_posts WHERE id = p_post_id) THEN
+        RAISE EXCEPTION 'Không tìm thấy bài viết';
+    END IF;
+
+    SELECT vote INTO v_existing
+    FROM public.social_votes
+    WHERE user_id = v_uid AND post_id = p_post_id
+    FOR UPDATE;
+
+    IF p_vote = 0 OR (FOUND AND v_existing = p_vote) THEN
+        DELETE FROM public.social_votes
+        WHERE user_id = v_uid AND post_id = p_post_id;
+        v_my_vote := 0;
+    ELSIF FOUND THEN
+        UPDATE public.social_votes
+        SET vote = p_vote, updated_at = now()
+        WHERE user_id = v_uid AND post_id = p_post_id;
+        v_my_vote := p_vote;
+    ELSE
+        INSERT INTO public.social_votes (user_id, post_id, vote)
+        VALUES (v_uid, p_post_id, p_vote);
+        v_my_vote := p_vote;
+    END IF;
+
+    SELECT
+        COALESCE(count(*) FILTER (WHERE vote = 1), 0)::int,
+        COALESCE(count(*) FILTER (WHERE vote = -1), 0)::int
+    INTO v_up, v_down
+    FROM public.social_votes
+    WHERE post_id = p_post_id;
+
+    RETURN jsonb_build_object(
+        'post_id', p_post_id,
+        'upvotes', v_up,
+        'downvotes', v_down,
+        'score', v_up - v_down,
+        'my_vote', v_my_vote
+    );
+END;
+$$;
+
+-- 4.43 Get All Comments for a Post (3-level hierarchy metadata included)
+CREATE OR REPLACE FUNCTION public.echat_social_get_comments(
+    p_token TEXT,
+    p_post_id BIGINT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+    v_uid      UUID;
+    v_comments JSONB;
+BEGIN
+    v_uid := public._echat_resolve_session(p_token);
+
+    IF NOT EXISTS (SELECT 1 FROM public.social_posts WHERE id = p_post_id) THEN
+        RAISE EXCEPTION 'Không tìm thấy bài viết';
+    END IF;
+
+    SELECT COALESCE(jsonb_agg(comment_obj ORDER BY cid ASC), '[]'::jsonb)
+    INTO v_comments
+    FROM (
+        SELECT
+            c.id AS cid,
+            jsonb_build_object(
+                'id', c.id,
+                'post_id', c.post_id,
+                'author_id', c.author_id,
+                'author_username', u.username,
+                'parent_id', c.parent_id,
+                'root_id', c.root_id,
+                'depth', c.depth,
+                'content', c.content,
+                'created_at', c.created_at,
+                'updated_at', c.updated_at,
+                'upvotes', COALESCE((SELECT count(*)::int FROM public.social_votes v WHERE v.comment_id = c.id AND v.vote = 1), 0),
+                'downvotes', COALESCE((SELECT count(*)::int FROM public.social_votes v WHERE v.comment_id = c.id AND v.vote = -1), 0),
+                'score', COALESCE((SELECT SUM(v.vote)::int FROM public.social_votes v WHERE v.comment_id = c.id), 0),
+                'my_vote', COALESCE((SELECT v.vote::int FROM public.social_votes v WHERE v.comment_id = c.id AND v.user_id = v_uid), 0)
+            ) AS comment_obj
+        FROM public.social_comments c
+        JOIN public.app_users u ON u.id = c.author_id
+        WHERE c.post_id = p_post_id
+        ORDER BY c.id ASC
+        LIMIT 500
+    ) sub;
+
+    RETURN v_comments;
+END;
+$$;
+
+-- 4.44 Create Comment (Supports 3 Levels: depth 1, 2, 3)
+CREATE OR REPLACE FUNCTION public.echat_social_create_comment(
+    p_token TEXT,
+    p_post_id BIGINT,
+    p_content TEXT,
+    p_parent_id BIGINT DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+    v_uid        UUID;
+    v_username   TEXT;
+    v_content    TEXT := trim(COALESCE(p_content, ''));
+    v_depth      SMALLINT := 1;
+    v_root_id    BIGINT := NULL;
+    v_parent     RECORD;
+    v_comment    RECORD;
+    v_post_count INT;
+BEGIN
+    v_uid := public._echat_resolve_session(p_token);
+
+    PERFORM public._echat_consume_rate_limit(
+        'social_comment:' || v_uid::text,
+        20,
+        60,
+        'Bạn bình luận quá nhanh, hãy chờ một lát'
+    );
+
+    IF char_length(v_content) = 0 OR char_length(v_content) > 4000 THEN
+        RAISE EXCEPTION 'Bình luận phải dài từ 1 đến 4000 ký tự';
+    END IF;
+
+    IF NOT EXISTS (SELECT 1 FROM public.social_posts WHERE id = p_post_id) THEN
+        RAISE EXCEPTION 'Không tìm thấy bài viết';
+    END IF;
+
+    IF p_parent_id IS NOT NULL THEN
+        SELECT id, post_id, root_id, depth INTO v_parent
+        FROM public.social_comments
+        WHERE id = p_parent_id;
+
+        IF NOT FOUND OR v_parent.post_id <> p_post_id THEN
+            RAISE EXCEPTION 'Không tìm thấy bình luận cha hợp lệ';
+        END IF;
+
+        IF v_parent.depth >= 3 THEN
+            RAISE EXCEPTION 'Bình luận chỉ hỗ trợ tối đa 3 cấp';
+        END IF;
+
+        v_depth := v_parent.depth + 1;
+        v_root_id := COALESCE(v_parent.root_id, v_parent.id);
+    END IF;
+
+    SELECT username INTO v_username
+    FROM public.app_users
+    WHERE id = v_uid;
+
+    INSERT INTO public.social_comments (post_id, author_id, parent_id, root_id, depth, content)
+    VALUES (p_post_id, v_uid, p_parent_id, v_root_id, v_depth, v_content)
+    RETURNING * INTO v_comment;
+
+    SELECT count(*)::int INTO v_post_count
+    FROM public.social_comments
+    WHERE post_id = p_post_id;
+
+    RETURN jsonb_build_object(
+        'comment', jsonb_build_object(
+            'id', v_comment.id,
+            'post_id', v_comment.post_id,
+            'author_id', v_comment.author_id,
+            'author_username', v_username,
+            'parent_id', v_comment.parent_id,
+            'root_id', v_comment.root_id,
+            'depth', v_comment.depth,
+            'content', v_comment.content,
+            'created_at', v_comment.created_at,
+            'updated_at', v_comment.updated_at,
+            'upvotes', 0,
+            'downvotes', 0,
+            'score', 0,
+            'my_vote', 0
+        ),
+        'post_comment_count', v_post_count
+    );
+END;
+$$;
+
+-- 4.45 Delete Comment (comment author or post author; cascades child replies & votes)
+CREATE OR REPLACE FUNCTION public.echat_social_delete_comment(
+    p_token TEXT,
+    p_comment_id BIGINT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+    v_uid         UUID;
+    v_comment     RECORD;
+    v_post_author UUID;
+    v_post_count  INT;
+BEGIN
+    v_uid := public._echat_resolve_session(p_token);
+
+    SELECT id, post_id, author_id INTO v_comment
+    FROM public.social_comments
+    WHERE id = p_comment_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Không tìm thấy bình luận';
+    END IF;
+
+    SELECT author_id INTO v_post_author
+    FROM public.social_posts
+    WHERE id = v_comment.post_id;
+
+    IF v_comment.author_id <> v_uid AND v_post_author <> v_uid THEN
+        RAISE EXCEPTION 'Bạn chỉ có thể xóa bình luận của chính mình hoặc trên bài viết của bạn';
+    END IF;
+
+    DELETE FROM public.social_comments WHERE id = p_comment_id;
+
+    SELECT count(*)::int INTO v_post_count
+    FROM public.social_comments
+    WHERE post_id = v_comment.post_id;
+
+    RETURN jsonb_build_object(
+        'ok', true,
+        'post_id', v_comment.post_id,
+        'comment_id', p_comment_id,
+        'post_comment_count', v_post_count
+    );
+END;
+$$;
+
+-- 4.46 Vote on a Comment (p_vote: 1 = UpVote, -1 = DownVote, 0 = Clear; clicking same vote toggles off)
+CREATE OR REPLACE FUNCTION public.echat_social_vote_comment(
+    p_token TEXT,
+    p_comment_id BIGINT,
+    p_vote SMALLINT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+    v_uid       UUID;
+    v_post_id   BIGINT;
+    v_existing  SMALLINT;
+    v_my_vote   SMALLINT := 0;
+    v_up        INT;
+    v_down      INT;
+BEGIN
+    v_uid := public._echat_resolve_session(p_token);
+
+    IF p_vote NOT IN (-1, 0, 1) THEN
+        RAISE EXCEPTION 'Giá trị vote không hợp lệ (chỉ nhận 1, -1 hoặc 0)';
+    END IF;
+
+    SELECT post_id INTO v_post_id
+    FROM public.social_comments
+    WHERE id = p_comment_id;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Không tìm thấy bình luận';
+    END IF;
+
+    SELECT vote INTO v_existing
+    FROM public.social_votes
+    WHERE user_id = v_uid AND comment_id = p_comment_id
+    FOR UPDATE;
+
+    IF p_vote = 0 OR (FOUND AND v_existing = p_vote) THEN
+        DELETE FROM public.social_votes
+        WHERE user_id = v_uid AND comment_id = p_comment_id;
+        v_my_vote := 0;
+    ELSIF FOUND THEN
+        UPDATE public.social_votes
+        SET vote = p_vote, updated_at = now()
+        WHERE user_id = v_uid AND comment_id = p_comment_id;
+        v_my_vote := p_vote;
+    ELSE
+        INSERT INTO public.social_votes (user_id, comment_id, vote)
+        VALUES (v_uid, p_comment_id, p_vote);
+        v_my_vote := p_vote;
+    END IF;
+
+    SELECT
+        COALESCE(count(*) FILTER (WHERE vote = 1), 0)::int,
+        COALESCE(count(*) FILTER (WHERE vote = -1), 0)::int
+    INTO v_up, v_down
+    FROM public.social_votes
+    WHERE comment_id = p_comment_id;
+
+    RETURN jsonb_build_object(
+        'post_id', v_post_id,
+        'comment_id', p_comment_id,
+        'upvotes', v_up,
+        'downvotes', v_down,
+        'score', v_up - v_down,
+        'my_vote', v_my_vote
+    );
+END;
+$$;
+
 -- ----------------------------------------------------------------------------
 -- 5. Grant RPC Execute Permissions to Supabase API Roles
 -- ----------------------------------------------------------------------------
@@ -3514,3 +4195,11 @@ GRANT EXECUTE ON FUNCTION public.echat_set_typing(TEXT, UUID, INT, BOOLEAN)     
 GRANT EXECUTE ON FUNCTION public.echat_recall_message(TEXT, BOOLEAN, BIGINT)       TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.echat_delete_message(TEXT, BOOLEAN, BIGINT, BOOLEAN) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.echat_edit_message(TEXT, BOOLEAN, BIGINT, TEXT)      TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.echat_social_get_posts(TEXT, BIGINT, INT, TEXT, BOOLEAN, INT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.echat_social_create_post(TEXT, TEXT, UUID[])         TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.echat_social_delete_post(TEXT, BIGINT)               TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.echat_social_vote_post(TEXT, BIGINT, SMALLINT)       TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.echat_social_get_comments(TEXT, BIGINT)              TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.echat_social_create_comment(TEXT, BIGINT, TEXT, BIGINT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.echat_social_delete_comment(TEXT, BIGINT)            TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.echat_social_vote_comment(TEXT, BIGINT, SMALLINT)    TO anon, authenticated;

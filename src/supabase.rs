@@ -14,7 +14,8 @@ use crate::models::{
     AuthSession, DeleteFileResponse, EditMessageResponse, FileDownloadInfo, FriendActionResponse,
     JoinRoomResponse, Message, MessageActionResponse, MyFilesOverview, Overview,
     PrivateRoomActionResponse, RoomBanItem, RoomMemberItem, RoomMessage, SearchUserItem,
-    StorageReservation, UserIdentity,
+    SocialComment, SocialCreateCommentResponse, SocialDeleteCommentResponse, SocialPost,
+    SocialVoteCommentResponse, SocialVotePostResponse, StorageReservation, UserIdentity,
 };
 
 #[derive(Debug, Clone)]
@@ -962,5 +963,141 @@ impl SupabaseClient {
         }
 
         Ok(res)
+    }
+
+    // ========================================================================
+    // Social Net (Menu #4) RPCs
+    // ========================================================================
+
+    pub async fn social_get_posts(
+        &self,
+        token: &str,
+        before_id: Option<i64>,
+        limit: i32,
+        sort: &str,
+        author_only: bool,
+        offset: i32,
+    ) -> Result<Vec<SocialPost>> {
+        let mut obj = serde_json::Map::new();
+        obj.insert("p_token".into(), json!(token));
+        obj.insert("p_limit".into(), json!(limit));
+        obj.insert("p_sort".into(), json!(sort));
+        obj.insert("p_author_only".into(), json!(author_only));
+        obj.insert("p_offset".into(), json!(offset));
+        if let Some(bid) = before_id {
+            obj.insert("p_before_id".into(), json!(bid));
+        }
+        self.rpc("echat_social_get_posts", Value::Object(obj)).await
+    }
+
+    pub async fn social_create_post(
+        &self,
+        token: &str,
+        content: &str,
+        attachment_ids: &[Uuid],
+    ) -> Result<SocialPost> {
+        let mut obj = serde_json::Map::new();
+        obj.insert("p_token".into(), json!(token));
+        obj.insert("p_content".into(), json!(content));
+        if !attachment_ids.is_empty() {
+            obj.insert("p_attachment_ids".into(), json!(attachment_ids));
+        }
+        self.rpc("echat_social_create_post", Value::Object(obj))
+            .await
+    }
+
+    pub async fn social_delete_post(&self, token: &str, post_id: i64) -> Result<()> {
+        let _: Value = self
+            .rpc(
+                "echat_social_delete_post",
+                json!({
+                    "p_token": token,
+                    "p_post_id": post_id
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn social_vote_post(
+        &self,
+        token: &str,
+        post_id: i64,
+        vote: i8,
+    ) -> Result<SocialVotePostResponse> {
+        self.rpc(
+            "echat_social_vote_post",
+            json!({
+                "p_token": token,
+                "p_post_id": post_id,
+                "p_vote": vote
+            }),
+        )
+        .await
+    }
+
+    pub async fn social_get_comments(
+        &self,
+        token: &str,
+        post_id: i64,
+    ) -> Result<Vec<SocialComment>> {
+        self.rpc(
+            "echat_social_get_comments",
+            json!({
+                "p_token": token,
+                "p_post_id": post_id
+            }),
+        )
+        .await
+    }
+
+    pub async fn social_create_comment(
+        &self,
+        token: &str,
+        post_id: i64,
+        content: &str,
+        parent_id: Option<i64>,
+    ) -> Result<SocialCreateCommentResponse> {
+        let mut obj = serde_json::Map::new();
+        obj.insert("p_token".into(), json!(token));
+        obj.insert("p_post_id".into(), json!(post_id));
+        obj.insert("p_content".into(), json!(content));
+        if let Some(pid) = parent_id {
+            obj.insert("p_parent_id".into(), json!(pid));
+        }
+        self.rpc("echat_social_create_comment", Value::Object(obj))
+            .await
+    }
+
+    pub async fn social_delete_comment(
+        &self,
+        token: &str,
+        comment_id: i64,
+    ) -> Result<SocialDeleteCommentResponse> {
+        self.rpc(
+            "echat_social_delete_comment",
+            json!({
+                "p_token": token,
+                "p_comment_id": comment_id
+            }),
+        )
+        .await
+    }
+
+    pub async fn social_vote_comment(
+        &self,
+        token: &str,
+        comment_id: i64,
+        vote: i8,
+    ) -> Result<SocialVoteCommentResponse> {
+        self.rpc(
+            "echat_social_vote_comment",
+            json!({
+                "p_token": token,
+                "p_comment_id": comment_id,
+                "p_vote": vote
+            }),
+        )
+        .await
     }
 }

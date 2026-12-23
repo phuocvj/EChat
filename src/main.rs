@@ -9,6 +9,7 @@ mod input;
 mod media;
 mod models;
 mod notify;
+mod social;
 mod supabase;
 mod theme;
 mod ui;

@@ -121,12 +121,18 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                     theme.status_select,
                     "1/2 hoặc ↑/↓: chọn phạm vi xóa  Enter/Click: xóa  Esc: hủy",
                 ),
+                Overlay::SocialMenu(_) => (
+                    "SOCIAL MENU",
+                    theme.status_help,
+                    "↑/↓: chọn chức năng  Enter/Click: thực hiện  Esc/F2: đóng",
+                ),
                 Overlay::None => match app.chat_focus {
                     ChatFocus::Composer => ("INSERT", theme.status_input, ""),
                     ChatFocus::Sidebar => match app.sidebar_tab {
                         SidebarTab::Friends => ("NORMAL", theme.status_normal, ""),
                         SidebarTab::Rooms => ("SERVERS", theme.status_normal, ""),
                         SidebarTab::Private => ("PRIVATE", theme.status_normal, ""),
+                        SidebarTab::Social => ("SOCIAL", theme.status_help, ""),
                     },
                 },
             },

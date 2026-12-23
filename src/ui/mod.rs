@@ -11,6 +11,7 @@ pub mod room_members;
 pub mod search;
 pub mod settings;
 pub mod setup;
+pub mod social;
 pub mod status_bar;
 pub mod update;
 
@@ -20,6 +21,7 @@ use ratatui::{
     text::{Line, Span},
     Frame,
 };
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Overlay, Screen};
 use crate::input::TextInput;
@@ -57,6 +59,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
                 Overlay::Confirm(action) => confirm::render(frame, main_area, action, &app.theme),
                 Overlay::DeleteMessage => delete_modal::render(frame, main_area, app),
                 Overlay::Effects(index) => chat::render_effects(frame, main_area, app, *index),
+                Overlay::SocialMenu(index) => social::render_social_menu(frame, main_area, app, *index),
                 Overlay::Help => help::render(frame, main_area, &app.theme),
             }
         }
@@ -127,6 +130,70 @@ pub fn render_input_line(
     }
 }
 
+pub fn wrap_text_lines(text: &str, max_width: usize) -> Vec<String> {
+    if max_width == 0 {
+        return vec![text.to_string()];
+    }
+    let mut lines = Vec::new();
+    for para in text.split('\n') {
+        let trimmed = para.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut current_w = 0usize;
+
+        for word in trimmed.split_whitespace() {
+            let ww = UnicodeWidthStr::width(word);
+            if current_w == 0 {
+                if ww <= max_width {
+                    current.push_str(word);
+                    current_w = ww;
+                } else {
+                    for ch in word.chars() {
+                        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+                        if current_w + cw > max_width && current_w > 0 {
+                            lines.push(std::mem::take(&mut current));
+                            current_w = 0;
+                        }
+                        current.push(ch);
+                        current_w += cw;
+                    }
+                }
+            } else if current_w + 1 + ww <= max_width {
+                current.push(' ');
+                current.push_str(word);
+                current_w += 1 + ww;
+            } else {
+                lines.push(std::mem::take(&mut current));
+                current_w = 0;
+                if ww <= max_width {
+                    current.push_str(word);
+                    current_w = ww;
+                } else {
+                    for ch in word.chars() {
+                        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+                        if current_w + cw > max_width && current_w > 0 {
+                            lines.push(std::mem::take(&mut current));
+                            current_w = 0;
+                        }
+                        current.push(ch);
+                        current_w += cw;
+                    }
+                }
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
 pub fn render_multiline_input(
     input: &TextInput,
     max_width: usize,
@@ -136,7 +203,11 @@ pub fn render_multiline_input(
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     if input.is_empty() && !focused {
-        return vec![Line::from(Span::styled(placeholder.to_string(), theme.muted))];
+        return wrap_text_lines(placeholder, max_width)
+            .into_iter()
+            .take(max_lines.max(1))
+            .map(|l| Line::from(Span::styled(l, theme.muted)))
+            .collect();
     }
 
     let sel_style = Style::default()
@@ -187,4 +258,25 @@ pub fn render_multiline_input(
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_text_lines_preserves_full_vietnamese_placeholder_at_any_width() {
+        let placeholder = "Bạn đang nghĩ gì? Click vào đây hoặc nhấn i để viết bài (Ctrl+Enter xuống dòng, Ctrl+P/Ctrl+V đính kèm ảnh)...";
+        for width in [24usize, 40, 68, 120] {
+            let wrapped = wrap_text_lines(placeholder, width);
+            assert!(!wrapped.is_empty());
+            for line in &wrapped {
+                assert!(
+                    UnicodeWidthStr::width(line.as_str()) <= width,
+                    "line {line:?} exceeded width {width}"
+                );
+            }
+            assert_eq!(wrapped.join(" "), placeholder);
+        }
+    }
 }

@@ -108,7 +108,7 @@ impl ChatLayoutCache {
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
-    let sidebar_width = area.width.clamp(28, 36);
+    let sidebar_width = area.width.clamp(30, 38);
     let [sidebar_area, _gutter, chat_area] = Layout::horizontal([
         Constraint::Length(sidebar_width),
         Constraint::Length(1),
@@ -117,6 +117,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     .areas(area);
 
     app.hitboxes.sidebar_area = sidebar_area;
+    app.social.hitboxes.clear_frame();
     app.hitboxes.btn_join_room = Rect::default();
     app.hitboxes.btn_search = Rect::default();
     app.hitboxes.btn_requests = Rect::default();
@@ -142,6 +143,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     match app.sidebar_tab {
         SidebarTab::Friends => render_friend_chat_pane(frame, chat_area, app),
         SidebarTab::Rooms | SidebarTab::Private => render_room_chat_pane(frame, chat_area, app),
+        SidebarTab::Social => crate::ui::social::render_main_pane(frame, chat_area, app),
     }
 }
 
@@ -176,17 +178,19 @@ fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
     ])
     .areas(inner);
 
-    // 3 Top Tabs: [1:DM] [2:Srv] [3:Priv]
-    let [tab_friends, tab_rooms, tab_private] = Layout::horizontal([
-        Constraint::Ratio(1, 3),
-        Constraint::Ratio(1, 3),
-        Constraint::Ratio(1, 3),
+    // 4 Top Tabs: [1:DM] [2:Srv] [3:Prv] [4:Net]
+    let [tab_friends, tab_rooms, tab_private, tab_social] = Layout::horizontal([
+        Constraint::Ratio(1, 4),
+        Constraint::Ratio(1, 4),
+        Constraint::Ratio(1, 4),
+        Constraint::Ratio(1, 4),
     ])
     .areas(tabs_area);
 
     app.hitboxes.tab_friends = tab_friends;
     app.hitboxes.tab_rooms = tab_rooms;
     app.hitboxes.tab_private = tab_private;
+    app.hitboxes.tab_social = tab_social;
 
     let f_unread = app.total_friend_unread();
     let r_unread = app.total_room_unread();
@@ -203,10 +207,11 @@ fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
         "2:Srv".to_string()
     };
     let priv_label = if p_unread > 0 {
-        format!("3:Priv({p_unread})")
+        format!("3:Prv({p_unread})")
     } else {
-        "3:Priv".to_string()
+        "3:Prv".to_string()
     };
+    let social_label = "4:Net";
 
     let f_style = if app.sidebar_tab == SidebarTab::Friends {
         theme.status_normal
@@ -220,6 +225,11 @@ fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     let p_style = if app.sidebar_tab == SidebarTab::Private {
         theme.status_select
+    } else {
+        theme.muted
+    };
+    let s_style = if app.sidebar_tab == SidebarTab::Social {
+        theme.status_help
     } else {
         theme.muted
     };
@@ -239,8 +249,13 @@ fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
             .alignment(Alignment::Center),
         tab_private,
     );
+    frame.render_widget(
+        Paragraph::new(Span::styled(format!(" {social_label} "), s_style))
+            .alignment(Alignment::Center),
+        tab_social,
+    );
 
-    // Quick Action Bar (adapts for Private tab vs Friends/Servers)
+    // Quick Action Bar (adapts for Private, Social, vs Friends/Servers)
     let half = actions_area.width / 2;
     let left_btn = Rect {
         x: actions_area.x,
@@ -255,7 +270,26 @@ fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
         height: 1,
     };
 
-    if app.sidebar_tab == SidebarTab::Private {
+    if app.sidebar_tab == SidebarTab::Social {
+        app.social.hitboxes.btn_new_post = left_btn;
+        app.social.hitboxes.btn_refresh = right_btn;
+
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" c", theme.key),
+                Span::styled(" Đăng bài", theme.success),
+            ])),
+            left_btn,
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("r", theme.key),
+                Span::styled(" Làm mới ", theme.accent),
+            ]))
+            .alignment(Alignment::Right),
+            right_btn,
+        );
+    } else if app.sidebar_tab == SidebarTab::Private {
         app.hitboxes.btn_create_private = left_btn;
         app.hitboxes.btn_join_private = right_btn;
 
@@ -314,6 +348,7 @@ fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut App) {
         SidebarTab::Friends => render_friends_list(frame, list_area, app),
         SidebarTab::Rooms => render_rooms_list(frame, list_area, app),
         SidebarTab::Private => render_private_rooms_list(frame, list_area, app),
+        SidebarTab::Social => crate::ui::social::render_sidebar_list(frame, list_area, app),
     }
 }
 
